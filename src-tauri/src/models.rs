@@ -12,7 +12,9 @@ pub struct PreviewSession {
     pub session_id: String,
     pub preview_url: String,
     pub stream_uri: String,
-    pub has_audio: bool,
+    pub has_audio: Option<bool>,
+    pub video_codec: Option<String>,
+    pub reused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

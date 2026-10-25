@@ -216,6 +216,17 @@ pub async fn diagnose_camera(
     let device_url = format!("http://{}:{}/onvif/device_service", address, port);
     let mut report = format!("=== ONVIF 診斷報告 ===\n裝置: {}:{}\n\n", address, port);
 
+    report.push_str("【執行環境】\n");
+    match crate::stream::ffmpeg_version() {
+        Some(version) => report.push_str(&format!("  ffmpeg: {version}\n")),
+        None => report.push_str("  ffmpeg: ❌ 找不到或無法執行\n"),
+    }
+    report.push_str(&format!(
+        "  預覽探測模式: {}\n  預覽管線: {}\n  預覽啟動: 冷啟動使用一般 probe，等待 playlist 最多 10 秒\n\n",
+        crate::stream::probe_mode_description(),
+        crate::stream::preview_pipeline_description()
+    ));
+
     // 1. Build session
     let session = match OnvifSession::builder(&device_url)
         .with_credentials(username, password)

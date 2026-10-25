@@ -19,7 +19,11 @@ export const useCameraStore = defineStore("camera", () => {
   const currentStreamUri = ref<string | null>(null);
   const previewUrl = ref<string | null>(null);
   const previewSessionId = ref<string | null>(null);
-  const previewHasAudio = ref(false);
+  const previewHasAudio = ref<boolean | null>(null);
+  const previewReused = ref(false);
+  // Monotonic nonce: every startPreview triggers a fresh player attach even
+  // when the warm stream returns the same URL/session id.
+  const previewAttachId = ref(0);
   const audioEnabled = ref(false);
   const isPreviewing = ref(false);
   const error = ref<string | null>(null);
@@ -28,7 +32,11 @@ export const useCameraStore = defineStore("camera", () => {
 
   interface CachedPreview {
     streamUri: string;
-    hasAudio: boolean;
+    // null means the audio probe failed; it must be re-probed next time
+    // instead of being remembered as "no audio".
+    hasAudio: boolean | null;
+    // null means the codec probe failed; the next cold start probes again.
+    videoCodec: string | null;
     cachedAt: number;
   }
 
@@ -64,7 +72,8 @@ export const useCameraStore = defineStore("camera", () => {
     currentStreamUri.value = null;
     previewUrl.value = null;
     previewSessionId.value = null;
-    previewHasAudio.value = false;
+    previewHasAudio.value = null;
+    previewReused.value = false;
     audioEnabled.value = false;
     isPreviewing.value = false;
     isLoadingStream.value = false;
@@ -251,10 +260,12 @@ export const useCameraStore = defineStore("camera", () => {
     const cacheKey = cameraId ? previewCacheKey(cameraId, streamType) : null;
     const cached = cacheKey ? getCachedPreview(cacheKey) : null;
 
+    previewAttachId.value += 1;
     currentStreamUri.value = null;
     previewUrl.value = null;
     previewSessionId.value = null;
-    previewHasAudio.value = false;
+    previewHasAudio.value = null;
+    previewReused.value = false;
     audioEnabled.value = false;
     isPreviewing.value = false;
     isLoadingStream.value = true;
@@ -268,6 +279,7 @@ export const useCameraStore = defineStore("camera", () => {
         streamType,
         streamUri: useCache ? (cached?.streamUri ?? null) : null,
         hasAudio: useCache ? (cached?.hasAudio ?? null) : null,
+        videoCodec: useCache ? (cached?.videoCodec ?? null) : null,
         cameraId: cameraId ?? null,
       });
 
@@ -296,11 +308,21 @@ export const useCameraStore = defineStore("camera", () => {
       previewSessionId.value = preview.session_id;
       currentStreamUri.value = preview.stream_uri;
       previewHasAudio.value = preview.has_audio;
+      previewReused.value = preview.reused;
+      console.info(
+        `[preview] ${cameraId ?? `${address}:${port}`} ${streamType}: ${
+          preview.reused ? "暖流重用" : "冷啟動"
+        }${preview.video_codec ? `，codec=${preview.video_codec}` : "，codec 未知"}`,
+      );
 
       if (cacheKey) {
+        // `has_audio` / `video_codec` may be null when a probe failed. Keep the
+        // URI, but leave the failed capability unknown so the next preview
+        // probes it again instead of treating it as a confirmed value.
         previewCache.set(cacheKey, {
           streamUri: preview.stream_uri,
           hasAudio: preview.has_audio,
+          videoCodec: preview.video_codec,
           cachedAt: Date.now(),
         });
       }
@@ -319,6 +341,14 @@ export const useCameraStore = defineStore("camera", () => {
     clearPreviewState();
     try {
       await invoke("stop_preview");
+    } catch (e) {
+      error.value = String(e);
+    }
+  }
+
+  async function stopStream(cameraId: string, streamType: StreamType) {
+    try {
+      await invoke("stop_stream", { cameraId, streamType });
     } catch (e) {
       error.value = String(e);
     }
@@ -343,7 +373,7 @@ export const useCameraStore = defineStore("camera", () => {
   }
 
   function setAudioEnabled(enabled: boolean) {
-    audioEnabled.value = previewHasAudio.value ? enabled : false;
+    audioEnabled.value = previewHasAudio.value === false ? false : enabled;
   }
 
   function clearError() {
@@ -368,6 +398,8 @@ export const useCameraStore = defineStore("camera", () => {
     previewUrl,
     previewSessionId,
     previewHasAudio,
+    previewReused,
+    previewAttachId,
     audioEnabled,
     isPreviewing,
     error,
@@ -383,6 +415,7 @@ export const useCameraStore = defineStore("camera", () => {
     diagnoseCamera,
     startPreview,
     stopPreview,
+    stopStream,
     markPreviewReady,
     markPreviewFailed,
     setAudioEnabled,

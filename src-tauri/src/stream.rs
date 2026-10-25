@@ -7,13 +7,17 @@ use axum::{
     routing::get,
     Router,
 };
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Component, Path as StdPath, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::{
     net::TcpListener,
     process::{Child, Command},
-    sync::oneshot,
+    sync::{oneshot, Mutex},
     time::{sleep, timeout, Duration, Instant},
 };
 
@@ -23,90 +27,147 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-struct ActiveStream {
-    output_dir: PathBuf,
-    snapshot_path: Option<PathBuf>,
-    ffmpeg: Child,
-    shutdown_tx: oneshot::Sender<()>,
+/// 預覽池最多保留的暖流數量。
+pub const MAX_POOL_STREAMS: usize = 3;
+
+/// 預覽池的識別鍵。已儲存攝影機以 `(camera_id, stream_type)` 區分；沒有
+/// `camera_id` 的臨時預覽則以 `(address:port, stream_type)` 區分。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StreamKey {
+    Camera {
+        camera_id: String,
+        stream_type: String,
+    },
+    Address {
+        address: String,
+        port: u16,
+        stream_type: String,
+    },
 }
 
-fn snapshot_dir() -> PathBuf {
-    std::env::temp_dir().join("onvif-viewer-snapshots")
-}
-
-/// Path for the per-camera last-frame JPEG. Camera ids are UUIDs, but validate
-/// anyway so the frontend can never escape the snapshot directory.
-pub fn camera_snapshot_path(camera_id: &str) -> Option<PathBuf> {
-    if camera_id.is_empty()
-        || !camera_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    {
-        return None;
-    }
-
-    let dir = snapshot_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{camera_id}.jpg")))
-}
-
-pub fn delete_camera_snapshot(camera_id: &str) {
-    if let Some(path) = camera_snapshot_path(camera_id) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// Remove snapshots from the previous app run. Last frames are only meant to
-/// survive while the application is open.
-pub fn clear_stale_snapshots() {
-    let _ = std::fs::remove_dir_all(snapshot_dir());
-}
-
-fn hide_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
-}
-
-pub struct StreamManager {
-    active: Option<ActiveStream>,
-    active_generation: u64,
-    ffmpeg_checked: bool,
-}
-
-#[derive(Clone)]
-struct PreviewState {
-    output_dir: Arc<PathBuf>,
-    session_id: Arc<String>,
-}
-
-impl StreamManager {
-    pub fn new() -> Self {
-        Self {
-            active: None,
-            active_generation: 0,
-            ffmpeg_checked: false,
+impl StreamKey {
+    pub fn new(camera_id: Option<String>, address: &str, port: u16, stream_type: &str) -> Self {
+        match camera_id.filter(|id| !id.is_empty()) {
+            Some(camera_id) => Self::Camera {
+                camera_id,
+                stream_type: stream_type.to_string(),
+            },
+            None => Self::Address {
+                address: address.to_string(),
+                port,
+                stream_type: stream_type.to_string(),
+            },
         }
     }
 
-    pub async fn start(
-        &mut self,
-        rtsp_uri: &str,
-        has_audio_hint: Option<bool>,
-        camera_id: Option<String>,
-        generation: u64,
-    ) -> Result<PreviewSession> {
-        self.stop().await;
+    fn camera_id(&self) -> Option<&str> {
+        match self {
+            Self::Camera { camera_id, .. } => Some(camera_id),
+            Self::Address { .. } => None,
+        }
+    }
+}
 
-        let snapshot_path = camera_id.as_deref().and_then(camera_snapshot_path);
+/// 啟動一路暖流所需的資訊。RTSP URI、音訊能力與來源 codec 都由呼叫端先解析
+/// （優先使用前端提示／預覽快取），池內命中時不會再走到這裡。
+#[derive(Clone, Debug)]
+pub struct StreamRequest {
+    pub key: StreamKey,
+    pub rtsp_uri: String,
+    pub has_audio: Option<bool>,
+    pub video_codec: Option<String>,
+}
 
-        // Verify ffmpeg is available once per app run.
-        if !self.ffmpeg_checked {
+struct StreamResources {
+    output_dir: PathBuf,
+    ffmpeg: Option<Child>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
+    stop_hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl StreamResources {
+    async fn stop(mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(mut ffmpeg) = self.ffmpeg.take() {
+            let _ = ffmpeg.kill().await;
+        }
+        let _ = tokio::fs::remove_dir_all(&self.output_dir).await;
+        #[cfg(test)]
+        if let Some(stop_hook) = self.stop_hook.take() {
+            stop_hook();
+        }
+    }
+
+    fn stop_sync(mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(mut ffmpeg) = self.ffmpeg.take() {
+            let _ = ffmpeg.start_kill();
+            let _ = ffmpeg.try_wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.output_dir);
+        #[cfg(test)]
+        if let Some(stop_hook) = self.stop_hook.take() {
+            stop_hook();
+        }
+    }
+}
+
+struct StartedStream {
+    session: PreviewSession,
+    resources: StreamResources,
+}
+
+struct WarmStream {
+    session: PreviewSession,
+    resources: StreamResources,
+    last_used: u64,
+}
+
+impl WarmStream {
+    fn from_started(started: StartedStream, last_used: u64) -> Self {
+        Self {
+            session: started.session,
+            resources: started.resources,
+            last_used,
+        }
+    }
+
+    fn session(&self, reused: bool) -> PreviewSession {
+        let mut session = self.session.clone();
+        session.reused = reused;
+        session
+    }
+}
+
+/// 可注入的暖流啟動器。正式流程由 ffmpeg + HLS 伺服器實作；單元測試以 fake
+/// factory 記錄 start/stop，不連真相機也不執行 ffmpeg。
+trait StreamFactory: Send + Sync {
+    fn start<'a>(
+        &'a self,
+        request: StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedStream>> + Send + 'a>>;
+}
+
+struct RealStreamFactory {
+    ffmpeg_checked: AtomicBool,
+}
+
+impl RealStreamFactory {
+    fn new() -> Self {
+        Self {
+            ffmpeg_checked: AtomicBool::new(false),
+        }
+    }
+
+    async fn start_stream(&self, request: StreamRequest) -> Result<StartedStream> {
+        // Verify ffmpeg is available once per app run. Stream starts are
+        // serialized by the pool lock, so a plain check/store is sufficient.
+        if !self.ffmpeg_checked.load(Ordering::SeqCst) {
             let mut version_cmd = Command::new("ffmpeg");
             version_cmd
                 .arg("-version")
@@ -117,7 +178,7 @@ impl StreamManager {
                 .status()
                 .await
                 .context("找不到 ffmpeg，請先安裝 ffmpeg")?;
-            self.ffmpeg_checked = true;
+            self.ffmpeg_checked.store(true, Ordering::SeqCst);
         }
 
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -128,66 +189,53 @@ impl StreamManager {
         let playlist_path = output_dir.join("index.m3u8");
         let segment_pattern = output_dir.join("segment_%03d.ts");
         let ffmpeg_log_path = output_dir.join("ffmpeg.log");
-        let has_audio = match has_audio_hint {
-            Some(has_audio) => has_audio,
-            None => probe_has_audio(rtsp_uri).await,
-        };
 
-        // Spawn FFmpeg: RTSP → HLS (video + optional audio).
-        // Try low-latency probing first (SDP already contains codec info), and
-        // fall back to normal probing if a camera needs more input data.
-        let mut active_ffmpeg = None;
-        let mut last_error: Option<(anyhow::Error, Option<String>)> = None;
-        for (attempt, low_latency) in [true, false].into_iter().enumerate() {
-            let _ = tokio::fs::remove_file(&playlist_path).await;
-            let mut ffmpeg = spawn_hls_ffmpeg(
-                rtsp_uri,
-                low_latency,
-                &segment_pattern,
-                &playlist_path,
-                &ffmpeg_log_path,
-            )?;
-
-            match wait_for_playlist(&mut ffmpeg, &playlist_path).await {
-                Ok(()) => {
-                    active_ffmpeg = Some(ffmpeg);
-                    break;
-                }
-                Err(err) => {
-                    let _ = ffmpeg.kill().await;
-                    let details = read_ffmpeg_log(&ffmpeg_log_path).await;
-                    let should_retry =
-                        attempt == 0 && should_retry_with_default_probe(details.as_deref());
-                    last_error = Some((err, details));
-                    if !should_retry {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let ffmpeg = match active_ffmpeg {
-            Some(ffmpeg) => ffmpeg,
-            None => {
+        // Bind the local HLS server before starting ffmpeg so a bind failure
+        // does not leave a process or output directory behind.
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) => {
                 let _ = std::fs::remove_dir_all(&output_dir);
-                let (err, details) =
-                    last_error.expect("ffmpeg startup attempt always records an error");
-                return Err(match details {
-                    Some(details) => err.context(format!("ffmpeg 輸出：{details}")),
-                    None => err,
-                });
+                return Err(err.into());
             }
         };
-
-        // Start local HLS HTTP server on random port
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let preview_url = format!(
             "http://127.0.0.1:{}/preview/{}/index.m3u8",
             port, session_id
         );
 
+        // Spawn FFmpeg: RTSP → HLS (video + optional audio). The probe
+        // configuration is deliberately the known-good default; see
+        // docs/adr/0001-preview-probe-policy.md.
+        let started_at = Instant::now();
+        let mut ffmpeg = match spawn_hls_ffmpeg(
+            &request.rtsp_uri,
+            request.video_codec.as_deref(),
+            &segment_pattern,
+            &playlist_path,
+            &ffmpeg_log_path,
+        ) {
+            Ok(ffmpeg) => ffmpeg,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&output_dir);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = wait_for_playlist(&mut ffmpeg, &playlist_path).await {
+            let _ = ffmpeg.kill().await;
+            let details = read_ffmpeg_log(&ffmpeg_log_path).await;
+            let _ = std::fs::remove_dir_all(&output_dir);
+            let elapsed = started_at.elapsed().as_secs_f32();
+            let err = err.context(format!("ffmpeg 啟動耗時 {elapsed:.1} 秒"));
+            return Err(match details {
+                Some(details) => err.context(format!("ffmpeg 輸出：{details}")),
+                None => err,
+            });
+        }
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let state = PreviewState {
             output_dir: Arc::new(output_dir.clone()),
             session_id: Arc::new(session_id.clone()),
@@ -210,103 +258,304 @@ impl StreamManager {
                 .ok();
         });
 
-        self.active = Some(ActiveStream {
-            output_dir,
-            snapshot_path,
-            ffmpeg,
-            shutdown_tx,
-        });
-        self.active_generation = generation;
-
-        Ok(PreviewSession {
-            session_id,
-            preview_url,
-            stream_uri: rtsp_uri.to_string(),
-            has_audio,
+        Ok(StartedStream {
+            session: PreviewSession {
+                session_id,
+                preview_url,
+                stream_uri: request.rtsp_uri,
+                has_audio: request.has_audio,
+                video_codec: request.video_codec,
+                reused: false,
+            },
+            resources: StreamResources {
+                output_dir,
+                ffmpeg: Some(ffmpeg),
+                shutdown_tx: Some(shutdown_tx),
+                #[cfg(test)]
+                stop_hook: None,
+            },
         })
     }
+}
 
-    pub async fn stop(&mut self) {
-        self.active_generation = 0;
-        if let Some(mut active) = self.active.take() {
-            let _ = active.shutdown_tx.send(());
-            let _ = active.ffmpeg.kill().await;
-            if let Some(path) = &active.snapshot_path {
-                write_snapshot_from_hls(&active.output_dir, path);
-            }
-            let _ = std::fs::remove_dir_all(&active.output_dir);
-        }
-    }
-
-    /// Synchronous variant used when the process is exiting and awaiting the
-    /// async child cleanup is no longer possible.
-    pub fn stop_sync(&mut self) {
-        self.active_generation = 0;
-        if let Some(mut active) = self.active.take() {
-            let _ = active.shutdown_tx.send(());
-            let _ = active.ffmpeg.start_kill();
-            let _ = active.ffmpeg.try_wait();
-            if let Some(path) = &active.snapshot_path {
-                write_snapshot_from_hls(&active.output_dir, path);
-            }
-            let _ = std::fs::remove_dir_all(&active.output_dir);
-        }
-    }
-
-    /// Stop only if the active stream was started before `generation`.
-    /// A newer preview may have already replaced it while `stop_preview` was
-    /// waiting for the manager lock.
-    pub async fn stop_if_older_than(&mut self, generation: u64) {
-        if self.active_generation <= generation {
-            self.stop().await;
-        }
+impl StreamFactory for RealStreamFactory {
+    fn start<'a>(
+        &'a self,
+        request: StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedStream>> + Send + 'a>> {
+        Box::pin(async move { self.start_stream(request).await })
     }
 }
 
-impl Drop for StreamManager {
+#[derive(Clone)]
+struct PreviewState {
+    output_dir: Arc<PathBuf>,
+    session_id: Arc<String>,
+}
+
+struct PoolInner {
+    streams: HashMap<StreamKey, WarmStream>,
+    next_sequence: u64,
+}
+
+impl PoolInner {
+    fn new() -> Self {
+        Self {
+            streams: HashMap::new(),
+            next_sequence: 0,
+        }
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        sequence
+    }
+
+    fn touch(&mut self, key: &StreamKey) -> Option<PreviewSession> {
+        let sequence = self.next_sequence();
+        let stream = self.streams.get_mut(key)?;
+        stream.last_used = sequence;
+        Some(stream.session(true))
+    }
+
+    fn oldest_key(&self) -> Option<StreamKey> {
+        self.streams
+            .iter()
+            .min_by_key(|(_, stream)| stream.last_used)
+            .map(|(key, _)| key.clone())
+    }
+}
+
+/// 最多三路的預覽池。池內命中直接回傳既有工作階段；冷啟動才解析 RTSP／
+/// 音訊／codec 並啟動新的 ffmpeg。LRU 使用單調序號，不依賴 wall-clock。
+pub struct StreamPool {
+    inner: Mutex<PoolInner>,
+    /// 序列化冷啟動；只在 `preview_if` 的冷啟動路徑持有。查詢、停止與 LRU
+    /// 淘汰都只鎖 `inner`，避免 3–7 秒的 ffmpeg 啟動阻塞暖流切換。
+    start_lock: Mutex<()>,
+    factory: Box<dyn StreamFactory>,
+}
+
+impl StreamPool {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(PoolInner::new()),
+            start_lock: Mutex::new(()),
+            factory: Box::new(RealStreamFactory::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_factory(factory: Box<dyn StreamFactory>) -> Self {
+        Self {
+            inner: Mutex::new(PoolInner::new()),
+            start_lock: Mutex::new(()),
+            factory,
+        }
+    }
+
+    /// 只查池並更新 LRU，不做任何網路探測。呼叫端必須先查池，再解析
+    /// ONVIF／音訊／codec，確保暖流重用不會多花探測時間。
+    pub async fn lookup(&self, key: &StreamKey) -> Option<PreviewSession> {
+        let mut inner = self.inner.lock().await;
+        inner.touch(key)
+    }
+
+    /// 池內命中回傳 `reused = true`；否則淘汰 LRU 後啟動新的一路。
+    pub async fn preview(&self, request: StreamRequest) -> Result<PreviewSession> {
+        self.preview_if(request, || true).await
+    }
+
+    /// 與 `preview` 相同，但在啟動前後檢查請求是否仍是最新的一筆。若請求已
+    /// 被較新的操作取代，剛啟動的資源會立刻停止，不會污染池。
+    pub async fn preview_if<F>(
+        &self,
+        request: StreamRequest,
+        is_current: F,
+    ) -> Result<PreviewSession>
+    where
+        F: Fn() -> bool + Send,
+    {
+        // 短鎖查詢：命中立刻回傳，不等待 start_lock。
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(session) = inner.touch(&request.key) {
+                return Ok(session);
+            }
+        }
+
+        if !is_current() {
+            anyhow::bail!("預覽請求已被較新的操作取代");
+        }
+
+        // 冷啟動序列化。暖流查詢、停止與 LRU 淘汰都只鎖 inner，不會被
+        // 3–7 秒的 ffmpeg 啟動阻塞。
+        let _start_guard = self.start_lock.lock().await;
+
+        if !is_current() {
+            anyhow::bail!("預覽請求已被較新的操作取代");
+        }
+
+        // 等待 start_lock 期間，其他冷啟動可能已完成並插入同一個 key。
+        // 先把 LRU victim 從 inner 移除，停止工作留到鎖外。
+        let victims = {
+            let mut inner = self.inner.lock().await;
+
+            if let Some(session) = inner.touch(&request.key) {
+                return Ok(session);
+            }
+
+            if !is_current() {
+                anyhow::bail!("預覽請求已被較新的操作取代");
+            }
+
+            let mut victims = Vec::new();
+            while inner.streams.len() >= MAX_POOL_STREAMS {
+                let Some(victim) = inner.oldest_key() else {
+                    break;
+                };
+                if let Some(stream) = inner.streams.remove(&victim) {
+                    victims.push(stream);
+                }
+            }
+            victims
+        };
+
+        for victim in victims {
+            victim.resources.stop().await;
+        }
+
+        if !is_current() {
+            anyhow::bail!("預覽請求已被較新的操作取代");
+        }
+
+        // 啟動 ffmpeg／HLS 時只持有 start_lock，不持有 inner；因此暖流
+        // lookup 仍可立即回傳。
+        let key = request.key.clone();
+        let started = self.factory.start(request).await?;
+
+        if !is_current() {
+            started.resources.stop().await;
+            anyhow::bail!("預覽請求已被較新的操作取代");
+        }
+
+        let mut inner = self.inner.lock().await;
+
+        // 在最後一次取得 inner 時再檢查，避免刪除／編輯攝影機的
+        // stop_camera 已經先跑完，而這次冷啟動仍把暖流插回池內。
+        if !is_current() {
+            drop(inner);
+            started.resources.stop().await;
+            anyhow::bail!("預覽請求已被較新的操作取代");
+        }
+
+        let sequence = inner.next_sequence();
+        let stream = WarmStream::from_started(started, sequence);
+        let session = stream.session(false);
+        inner.streams.insert(key, stream);
+        Ok(session)
+    }
+
+    pub async fn stop_all(&self) {
+        let streams: Vec<WarmStream> = {
+            let mut inner = self.inner.lock().await;
+            inner.streams.drain().map(|(_, stream)| stream).collect()
+        };
+        for stream in streams {
+            stream.resources.stop().await;
+        }
+    }
+
+    /// 只停止指定攝影機的指定碼流。
+    pub async fn stop_stream(&self, camera_id: &str, stream_type: &str) {
+        let key = StreamKey::Camera {
+            camera_id: camera_id.to_string(),
+            stream_type: stream_type.to_string(),
+        };
+        let stream = {
+            let mut inner = self.inner.lock().await;
+            inner.streams.remove(&key)
+        };
+        if let Some(stream) = stream {
+            stream.resources.stop().await;
+        }
+    }
+
+    /// 停止指定攝影機在池內的所有暖流（主／副碼流都包含）。
+    pub async fn stop_camera(&self, camera_id: &str) {
+        let streams: Vec<WarmStream> = {
+            let mut inner = self.inner.lock().await;
+            let keys: Vec<StreamKey> = inner
+                .streams
+                .keys()
+                .filter(|key| key.camera_id() == Some(camera_id))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| inner.streams.remove(&key))
+                .collect()
+        };
+        for stream in streams {
+            stream.resources.stop().await;
+        }
+    }
+
+    /// App 關閉時使用：同步 kill ffmpeg、送 HLS shutdown、移除輸出目錄。
+    pub fn stop_all_sync(&self) {
+        let mut inner = self.inner.blocking_lock();
+        let streams: Vec<WarmStream> = inner.streams.drain().map(|(_, stream)| stream).collect();
+        for stream in streams {
+            stream.resources.stop_sync();
+        }
+    }
+
+    #[cfg(test)]
+    async fn keys(&self) -> Vec<StreamKey> {
+        self.inner.lock().await.streams.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    async fn len(&self) -> usize {
+        self.inner.lock().await.streams.len()
+    }
+}
+
+impl Drop for StreamPool {
     fn drop(&mut self) {
-        // Normal app shutdown may not run async cleanup; make sure an active
-        // preview does not keep pulling the camera stream after the window closes.
-        self.stop_sync();
+        // Normal shutdown calls `stop_all_sync` explicitly. This is a best-effort
+        // fallback for other drop paths; ffmpeg also has kill_on_drop enabled.
+        if let Ok(mut inner) = self.inner.try_lock() {
+            let streams: Vec<WarmStream> =
+                inner.streams.drain().map(|(_, stream)| stream).collect();
+            for stream in streams {
+                stream.resources.stop_sync();
+            }
+        }
     }
 }
 
-fn spawn_hls_ffmpeg(
-    rtsp_uri: &str,
-    low_latency: bool,
-    segment_pattern: &StdPath,
-    playlist_path: &StdPath,
-    log_path: &StdPath,
-) -> Result<Child> {
-    let mut ffmpeg = Command::new("ffmpeg");
-    ffmpeg.args(["-hide_banner", "-loglevel", "error"]);
-
-    if low_latency {
-        // RTSP SDP already carries the codec information, so waiting for a
-        // large probe buffer only delays the first segment. Some cameras do
-        // need normal probing; start() retries with this block disabled.
-        ffmpeg.args([
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-        ]);
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
 
-    ffmpeg
-        .args([
-            "-rtsp_transport",
-            "tcp",
-            "-i",
-            rtsp_uri,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
+/// H.264 來源直接 copy，避免二次壓縮；HEVC 與未知 codec 轉成 H.264，
+/// 讓 WebKitGTK 可以播放。
+fn video_encoder_args(video_codec: Option<&str>) -> &'static [&'static str] {
+    if video_codec
+        .map(|codec| codec.eq_ignore_ascii_case("h264"))
+        .unwrap_or(false)
+    {
+        &["-c:v", "copy"]
+    } else {
+        &[
             "-c:v",
             "libx264",
             "-preset",
@@ -319,6 +568,40 @@ fn spawn_hls_ffmpeg(
             "30",
             "-sc_threshold",
             "0",
+        ]
+    }
+}
+
+pub fn normalize_video_codec(codec: Option<&str>) -> Option<String> {
+    codec
+        .map(str::trim)
+        .filter(|codec| !codec.is_empty())
+        .map(|codec| codec.to_ascii_lowercase())
+}
+
+fn spawn_hls_ffmpeg(
+    rtsp_uri: &str,
+    video_codec: Option<&str>,
+    segment_pattern: &StdPath,
+    playlist_path: &StdPath,
+    log_path: &StdPath,
+) -> Result<Child> {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-hide_banner", "-loglevel", "error"]);
+
+    ffmpeg.args([
+        "-rtsp_transport",
+        "tcp",
+        "-i",
+        rtsp_uri,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+    ]);
+    ffmpeg.args(video_encoder_args(video_codec));
+    ffmpeg
+        .args([
             "-c:a",
             "aac",
             "-ar",
@@ -346,127 +629,42 @@ fn spawn_hls_ffmpeg(
     ffmpeg.spawn().context("無法啟動 ffmpeg")
 }
 
-fn snapshot_segments(output_dir: &StdPath) -> Vec<PathBuf> {
-    let mut names: Vec<String> = Vec::new();
-    if let Ok(content) = std::fs::read_to_string(output_dir.join("index.m3u8")) {
-        for line in content.lines().rev() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if line.ends_with(".ts") {
-                names.push(line.to_string());
-                if names.len() >= 2 {
-                    break;
-                }
-            }
-        }
+/// First line of `ffmpeg -version`, used by the diagnose report.
+pub fn ffmpeg_version() -> Option<String> {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.arg("-version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if names.is_empty() {
-        if let Ok(entries) = std::fs::read_dir(output_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ts"))
-                .collect();
-            paths.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-            paths.truncate(2);
-            return paths;
-        }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
     }
 
-    names
-        .into_iter()
-        .map(|name| output_dir.join(name))
-        .filter(|path| path.exists())
-        .collect()
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(str::to_string)
 }
 
-/// Extract a JPEG from the newest complete HLS segment. WebKitGTK returns a
-/// black frame when drawing an MSE-backed video onto a canvas, so the last
-/// frame must be produced by ffmpeg instead of the webview.
-fn write_snapshot_from_hls(output_dir: &StdPath, snapshot_path: &StdPath) {
-    let segments = snapshot_segments(output_dir);
-    if segments.is_empty() {
-        return;
-    }
-
-    let temp_path = snapshot_path.with_extension("tmp.jpg");
-    for segment in segments {
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(&segment)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=640:-2",
-                "-q:v",
-                "4",
-                "-an",
-                "-f",
-                "image2",
-            ])
-            .arg(&temp_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        if cmd.status().map(|status| status.success()).unwrap_or(false) {
-            let _ = std::fs::remove_file(snapshot_path);
-            let _ = std::fs::rename(&temp_path, snapshot_path);
-            return;
-        }
-        let _ = std::fs::remove_file(&temp_path);
-    }
+pub fn probe_mode_description() -> &'static str {
+    "一般 probe（無低延遲參數）"
 }
 
-fn should_retry_with_default_probe(details: Option<&str>) -> bool {
-    let Some(details) = details else {
-        return false;
-    };
-    let details = details.to_lowercase();
-
-    let looks_like_network_error = [
-        "no route to host",
-        "connection refused",
-        "connection reset",
-        "network is unreachable",
-        "timed out",
-        "unauthorized",
-        "401",
-        "403",
-        "404",
-    ]
-    .iter()
-    .any(|needle| details.contains(needle));
-    if looks_like_network_error {
-        return false;
-    }
-
-    ["probe", "codec", "invalid data", "unspecified", "could not find"]
-        .iter()
-        .any(|needle| details.contains(needle))
+pub fn preview_pipeline_description() -> &'static str {
+    "3 路預覽池（LRU 淘汰）；H.264 直接 copy，HEVC／其他轉 libx264"
 }
 
-async fn probe_has_audio(rtsp_uri: &str) -> bool {
+pub async fn probe_has_audio(rtsp_uri: &str) -> Option<bool> {
     let mut ffprobe = Command::new("ffprobe");
     ffprobe
         .args([
             "-v",
             "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
             "-rtsp_transport",
             "tcp",
             "-select_streams",
@@ -480,20 +678,71 @@ async fn probe_has_audio(rtsp_uri: &str) -> bool {
         .kill_on_drop(true);
     hide_window(&mut ffprobe);
 
-    // 音訊偵測只是附加功能，不能讓它卡住整個預覽流程。
+    // 音訊偵測只是附加功能，不能讓它卡住整個預覽流程；失敗時回傳「未知」，
+    // 讓前端不要把它當成「沒有音訊」快取起來。
     match timeout(Duration::from_secs(5), ffprobe.output()).await {
         Ok(Ok(output)) if output.status.success() => {
-            !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            Some(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+        }
+        Ok(Ok(output)) => {
+            eprintln!(
+                "ffprobe 音訊偵測失敗（狀態碼: {}），音訊能力未知",
+                output.status
+            );
+            None
         }
         Ok(Err(err)) => {
-            eprintln!("ffprobe 音訊偵測失敗，略過音訊：{err}");
-            false
+            eprintln!("ffprobe 音訊偵測失敗，音訊能力未知：{err}");
+            None
         }
         Err(_) => {
-            eprintln!("ffprobe 音訊偵測逾時，略過音訊");
-            false
+            eprintln!("ffprobe 音訊偵測逾時，音訊能力未知");
+            None
         }
-        _ => false,
+    }
+}
+
+/// 冷啟動時取得第一個視訊流的 codec_name。失敗或未知回傳 `None`，下次
+/// 冷啟動會重新探測；ffmpeg 則走 libx264 fallback。
+pub async fn probe_video_codec(rtsp_uri: &str) -> Option<String> {
+    let mut ffprobe = Command::new("ffprobe");
+    ffprobe
+        .args([
+            "-v",
+            "error",
+            "-rtsp_transport",
+            "tcp",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+            rtsp_uri,
+        ])
+        .kill_on_drop(true);
+    hide_window(&mut ffprobe);
+
+    match timeout(Duration::from_secs(5), ffprobe.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            normalize_video_codec(stdout.lines().next())
+        }
+        Ok(Ok(output)) => {
+            eprintln!(
+                "ffprobe codec 偵測失敗（狀態碼: {}），改用 libx264",
+                output.status
+            );
+            None
+        }
+        Ok(Err(err)) => {
+            eprintln!("ffprobe codec 偵測失敗，改用 libx264：{err}");
+            None
+        }
+        Err(_) => {
+            eprintln!("ffprobe codec 偵測逾時，改用 libx264");
+            None
+        }
     }
 }
 
@@ -598,30 +847,450 @@ fn content_type_for_path(path: &StdPath) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{camera_snapshot_path, should_retry_with_default_probe};
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
 
-    #[test]
-    fn retries_only_when_probing_may_be_the_cause() {
-        assert!(should_retry_with_default_probe(Some(
-            "Could not find codec parameters for stream 0"
-        )));
-        assert!(should_retry_with_default_probe(Some(
-            "Invalid data found when processing input"
-        )));
-        assert!(!should_retry_with_default_probe(Some(
-            "Connection refused"
-        )));
-        assert!(!should_retry_with_default_probe(Some(
-            "No route to host"
-        )));
-        assert!(!should_retry_with_default_probe(None));
+    #[derive(Clone)]
+    struct StartGate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeFactory {
+        starts: Arc<StdMutex<Vec<StreamKey>>>,
+        stops: Arc<StdMutex<Vec<StreamKey>>>,
+        failures: Arc<StdMutex<Vec<StreamKey>>>,
+        output_dirs: Arc<StdMutex<Vec<PathBuf>>>,
+        gate: Arc<StdMutex<Option<StartGate>>>,
+    }
+
+    impl FakeFactory {
+        fn fail(&self, key: StreamKey) {
+            self.failures.lock().unwrap().push(key);
+        }
+
+        fn block_next_start(&self) -> StartGate {
+            let gate = StartGate {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            };
+            *self.gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        fn start_count(&self) -> usize {
+            self.starts.lock().unwrap().len()
+        }
+
+        fn stop_count(&self) -> usize {
+            self.stops.lock().unwrap().len()
+        }
+
+        fn stopped(&self) -> Vec<StreamKey> {
+            self.stops.lock().unwrap().clone()
+        }
+
+        fn output_dirs(&self) -> Vec<PathBuf> {
+            self.output_dirs.lock().unwrap().clone()
+        }
+    }
+
+    impl StreamFactory for FakeFactory {
+        fn start<'a>(
+            &'a self,
+            request: StreamRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<StartedStream>> + Send + 'a>> {
+            Box::pin(async move {
+                let key = request.key.clone();
+                self.starts.lock().unwrap().push(key.clone());
+
+                let gate = { self.gate.lock().unwrap().take() };
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+
+                if self.failures.lock().unwrap().contains(&key) {
+                    anyhow::bail!("fake stream factory failure");
+                }
+
+                let output_dir = std::env::temp_dir()
+                    .join(format!("onvif-viewer-pool-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&output_dir).unwrap();
+                self.output_dirs.lock().unwrap().push(output_dir.clone());
+
+                let stops = self.stops.clone();
+                let stopped_key = key.clone();
+                Ok(StartedStream {
+                    session: PreviewSession {
+                        session_id: uuid::Uuid::new_v4().to_string(),
+                        preview_url: format!("http://127.0.0.1/fake/{}", uuid::Uuid::new_v4()),
+                        stream_uri: request.rtsp_uri,
+                        has_audio: request.has_audio,
+                        video_codec: request.video_codec,
+                        reused: false,
+                    },
+                    resources: StreamResources {
+                        output_dir,
+                        ffmpeg: None,
+                        shutdown_tx: None,
+                        stop_hook: Some(Box::new(move || {
+                            stops.lock().unwrap().push(stopped_key);
+                        })),
+                    },
+                })
+            })
+        }
+    }
+
+    fn camera_key(camera_id: &str, stream_type: &str) -> StreamKey {
+        StreamKey::new(Some(camera_id.to_string()), "10.0.0.1", 80, stream_type)
+    }
+
+    fn request(key: StreamKey) -> StreamRequest {
+        StreamRequest {
+            key,
+            rtsp_uri: "rtsp://fake/stream".to_string(),
+            has_audio: Some(true),
+            video_codec: Some("h264".to_string()),
+        }
+    }
+
+    fn pool_with(factory: &FakeFactory) -> StreamPool {
+        StreamPool::with_factory(Box::new(factory.clone()))
+    }
+
+    #[tokio::test]
+    async fn same_key_reuses_without_second_start() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let key = camera_key("camera-a", "sub");
+
+        let first = pool.preview(request(key.clone())).await.unwrap();
+        let second = pool.preview(request(key)).await.unwrap();
+
+        assert!(!first.reused);
+        assert!(second.reused);
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(first.preview_url, second.preview_url);
+        assert_eq!(factory.start_count(), 1);
+        assert_eq!(pool.len().await, 1);
+    }
+
+    #[tokio::test]
+    async fn lookup_hit_is_reused_without_starting_again() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let key = camera_key("camera-a", "sub");
+
+        pool.preview(request(key.clone())).await.unwrap();
+        let cached = pool.lookup(&key).await.unwrap();
+
+        assert!(cached.reused);
+        assert_eq!(factory.start_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn warm_lookup_is_not_blocked_by_cold_start() {
+        let factory = FakeFactory::default();
+        let pool = Arc::new(pool_with(&factory));
+        let warm_key = camera_key("camera-a", "sub");
+
+        pool.preview(request(warm_key.clone())).await.unwrap();
+
+        let gate = factory.block_next_start();
+        let cold_key = camera_key("camera-b", "sub");
+        let pool_for_start = pool.clone();
+        let cold_start =
+            tokio::spawn(async move { pool_for_start.preview(request(cold_key)).await });
+
+        gate.entered.notified().await;
+
+        // 冷啟動卡在 factory 時，暖流查詢仍必須立刻完成，不能等 start_lock。
+        let looked_up = timeout(Duration::from_millis(100), pool.lookup(&warm_key)).await;
+        assert!(looked_up.is_ok(), "warm lookup was blocked by cold start");
+        assert!(looked_up.unwrap().is_some());
+
+        gate.release.notify_one();
+        let cold_session = cold_start.await.unwrap().unwrap();
+        assert!(!cold_session.reused);
+        assert_eq!(pool.len().await, 2);
+
+        let keys = pool.keys().await;
+        assert!(keys.contains(&warm_key));
+        assert!(keys.contains(&camera_key("camera-b", "sub")));
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_start_stops_resources_without_inserting() {
+        let factory = FakeFactory::default();
+        let pool = Arc::new(pool_with(&factory));
+        let gate = factory.block_next_start();
+        let key = camera_key("camera-a", "sub");
+        let key_for_assert = key.clone();
+        let current = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let current_for_start = current.clone();
+        let pool_for_start = pool.clone();
+
+        let cold_start = tokio::spawn(async move {
+            pool_for_start
+                .preview_if(request(key), || {
+                    current_for_start.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+        });
+
+        gate.entered.notified().await;
+        current.store(false, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+
+        let result = cold_start.await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(pool.len().await, 0);
+        assert_eq!(factory.stopped(), vec![key_for_assert]);
+    }
+
+    #[tokio::test]
+    async fn lru_evicts_least_recently_used_stream() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let a = camera_key("camera-a", "sub");
+        let b = camera_key("camera-b", "sub");
+        let c = camera_key("camera-c", "sub");
+        let d = camera_key("camera-d", "sub");
+
+        pool.preview(request(a.clone())).await.unwrap();
+        pool.preview(request(b.clone())).await.unwrap();
+        pool.preview(request(c.clone())).await.unwrap();
+        // A 再次被檢視，B 成為最久沒看的一路。
+        pool.preview(request(a.clone())).await.unwrap();
+        pool.preview(request(d.clone())).await.unwrap();
+
+        let keys = pool.keys().await;
+        assert!(keys.contains(&a));
+        assert!(!keys.contains(&b));
+        assert!(keys.contains(&c));
+        assert!(keys.contains(&d));
+        assert_eq!(pool.len().await, MAX_POOL_STREAMS);
+        assert_eq!(factory.start_count(), 4);
+        assert_eq!(factory.stopped(), vec![b]);
+    }
+
+    #[tokio::test]
+    async fn pool_never_exceeds_max_streams() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+
+        for index in 0..5 {
+            let key = camera_key(&format!("camera-{index}"), "sub");
+            pool.preview(request(key)).await.unwrap();
+            assert!(pool.len().await <= MAX_POOL_STREAMS);
+        }
+
+        assert_eq!(pool.len().await, MAX_POOL_STREAMS);
+        assert_eq!(factory.start_count(), 5);
+        assert_eq!(factory.stop_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stop_all_clears_pool_and_removes_output_dirs() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let a = camera_key("camera-a", "sub");
+        let b = camera_key("camera-b", "sub");
+
+        pool.preview(request(a.clone())).await.unwrap();
+        pool.preview(request(b)).await.unwrap();
+        let output_dirs = factory.output_dirs();
+
+        pool.stop_all().await;
+
+        assert_eq!(pool.len().await, 0);
+        assert_eq!(factory.stop_count(), 2);
+        for dir in output_dirs {
+            assert!(!dir.exists());
+        }
+
+        let restarted = pool.preview(request(a)).await.unwrap();
+        assert!(!restarted.reused);
+        assert_eq!(factory.start_count(), 3);
     }
 
     #[test]
-    fn snapshot_path_rejects_unsafe_camera_ids() {
-        assert!(camera_snapshot_path("").is_none());
-        assert!(camera_snapshot_path("../other-camera").is_none());
-        assert!(camera_snapshot_path("a/b").is_none());
-        assert!(camera_snapshot_path("camera-id_123").is_some());
+    fn stop_all_sync_stops_streams_without_async_runtime() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                pool.preview(request(camera_key("camera-a", "sub")))
+                    .await
+                    .unwrap();
+                pool.preview(request(camera_key("camera-b", "main")))
+                    .await
+                    .unwrap();
+            });
+        }
+
+        pool.stop_all_sync();
+
+        assert_eq!(factory.stop_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_preview_does_not_start_a_stream() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+
+        let result = pool
+            .preview_if(request(camera_key("camera-a", "sub")), || false)
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(factory.start_count(), 0);
+        assert_eq!(pool.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_cold_start_does_not_pollute_pool() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let a = camera_key("camera-a", "sub");
+        let b = camera_key("camera-b", "sub");
+        factory.fail(b.clone());
+
+        pool.preview(request(a.clone())).await.unwrap();
+        let error = pool.preview(request(b.clone())).await.unwrap_err();
+
+        assert!(error.to_string().contains("fake stream factory failure"));
+        assert_eq!(pool.len().await, 1);
+        assert_eq!(factory.stopped(), Vec::<StreamKey>::new());
+        let keys = pool.keys().await;
+        assert!(keys.contains(&a));
+        assert!(!keys.contains(&b));
+
+        let c = camera_key("camera-c", "sub");
+        pool.preview(request(c)).await.unwrap();
+        assert_eq!(pool.len().await, 2);
+    }
+
+    #[tokio::test]
+    async fn main_and_sub_streams_are_distinct_keys() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let main = camera_key("camera-a", "main");
+        let sub = camera_key("camera-a", "sub");
+
+        let main_session = pool.preview(request(main.clone())).await.unwrap();
+        let sub_session = pool.preview(request(sub.clone())).await.unwrap();
+        let main_again = pool.preview(request(main)).await.unwrap();
+
+        assert!(!main_session.reused);
+        assert!(!sub_session.reused);
+        assert_ne!(main_session.session_id, sub_session.session_id);
+        assert!(main_again.reused);
+        assert_eq!(factory.start_count(), 2);
+        assert_eq!(pool.len().await, 2);
+    }
+
+    #[tokio::test]
+    async fn address_key_separates_port_and_stream_type() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let port_80_sub = StreamKey::new(None, "10.0.0.9", 80, "sub");
+        let port_81_sub = StreamKey::new(None, "10.0.0.9", 81, "sub");
+        let port_80_main = StreamKey::new(None, "10.0.0.9", 80, "main");
+
+        pool.preview(request(port_80_sub)).await.unwrap();
+        pool.preview(request(port_81_sub)).await.unwrap();
+        pool.preview(request(port_80_main)).await.unwrap();
+
+        assert_eq!(factory.start_count(), 3);
+        assert_eq!(pool.len().await, 3);
+    }
+
+    #[tokio::test]
+    async fn stop_stream_only_stops_the_requested_stream() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let main = camera_key("camera-a", "main");
+        let sub = camera_key("camera-a", "sub");
+
+        pool.preview(request(main.clone())).await.unwrap();
+        pool.preview(request(sub.clone())).await.unwrap();
+        pool.stop_stream("camera-a", "main").await;
+
+        let keys = pool.keys().await;
+        assert!(!keys.contains(&main));
+        assert!(keys.contains(&sub));
+        assert_eq!(factory.stopped(), vec![main]);
+        assert_eq!(pool.len().await, 1);
+    }
+
+    #[tokio::test]
+    async fn stop_camera_stops_all_stream_types() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let a_main = camera_key("camera-a", "main");
+        let a_sub = camera_key("camera-a", "sub");
+        let b_sub = camera_key("camera-b", "sub");
+
+        pool.preview(request(a_main.clone())).await.unwrap();
+        pool.preview(request(a_sub.clone())).await.unwrap();
+        pool.preview(request(b_sub.clone())).await.unwrap();
+        pool.stop_camera("camera-a").await;
+
+        let keys = pool.keys().await;
+        assert!(!keys.contains(&a_main));
+        assert!(!keys.contains(&a_sub));
+        assert!(keys.contains(&b_sub));
+        assert_eq!(factory.stop_count(), 2);
+        assert_eq!(pool.len().await, 1);
+    }
+
+    #[test]
+    fn h264_source_uses_stream_copy() {
+        let args = video_encoder_args(Some("h264"));
+
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
+        assert!(!args.contains(&"libx264"));
+    }
+
+    #[test]
+    fn hevc_source_uses_libx264() {
+        let args = video_encoder_args(Some("hevc"));
+
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(!args.contains(&"copy"));
+    }
+
+    #[test]
+    fn unknown_or_missing_codec_falls_back_to_libx264() {
+        for codec in [None, Some("mpeg4"), Some("")] {
+            let args = video_encoder_args(codec);
+
+            assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+            assert!(!args.contains(&"copy"));
+        }
+    }
+
+    #[test]
+    fn normalizes_codec_hints() {
+        assert_eq!(
+            normalize_video_codec(Some(" H264 ")),
+            Some("h264".to_string())
+        );
+        assert_eq!(
+            normalize_video_codec(Some("hevc")),
+            Some("hevc".to_string())
+        );
+        assert_eq!(normalize_video_codec(Some("   ")), None);
+        assert_eq!(normalize_video_codec(None), None);
     }
 }

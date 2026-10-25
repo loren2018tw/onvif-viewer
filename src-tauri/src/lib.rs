@@ -6,4 +6,4 @@ mod storage;
 pub mod stream;
 
 pub use commands::*;
-pub use stream::StreamManager;
+pub use stream::StreamPool;

@@ -304,24 +304,12 @@
               v-if="store.isLoadingStream && !store.previewUrl"
               class="cx-boot-frame"
             >
-              <img
-                v-if="previewPoster"
-                :src="previewPoster"
-                alt=""
-                class="cx-boot-poster"
-              />
-              <div class="text-center cx-boot cx-boot-overlay">
+              <div class="text-center cx-boot">
                 <div class="cx-boot-ring">
                   <v-progress-circular indeterminate color="primary" size="64" />
                 </div>
                 <div class="cx-boot-title">ESTABLISHING UPLINK</div>
-                <div class="mt-2 text-medium-emphasis">
-                  {{
-                    previewPoster
-                      ? "顯示上次畫面，正在重新連線..."
-                      : "正在連線攝影機..."
-                  }}
-                </div>
+                <div class="mt-2 text-medium-emphasis">正在連線攝影機...</div>
               </div>
             </div>
             <div
@@ -336,20 +324,12 @@
                 <span class="cx-corner cx-bl" aria-hidden="true"></span>
                 <span class="cx-corner cx-br" aria-hidden="true"></span>
                 <span class="cx-preview-grid" aria-hidden="true"></span>
-                <img
-                  v-if="previewPoster && !isPreviewVisible"
-                  :src="previewPoster"
-                  alt=""
-                  class="preview-poster"
-                />
                 <video
                   ref="previewVideo"
                   autoplay
                   playsinline
                   controls
-                  crossorigin="anonymous"
                   class="preview-video"
-                  :class="{ 'preview-video-hidden': !isPreviewVisible }"
                   @canplay="onPreviewReady"
                   @loadeddata="onPreviewReady"
                   @error="onPreviewPlaybackError"
@@ -365,13 +345,7 @@
                     size="56"
                   />
                   <div class="cx-loading-title">ESTABLISHING UPLINK</div>
-                  <div class="mt-1 text-medium-emphasis">
-                    {{
-                      previewPoster
-                        ? "顯示上次畫面，正在重新連線..."
-                        : "正在連線攝影機..."
-                    }}
-                  </div>
+                  <div class="mt-1 text-medium-emphasis">正在連線攝影機...</div>
                 </div>
               </div>
               <div v-if="store.currentStreamUri" class="mt-3">
@@ -398,31 +372,6 @@
                     </v-btn>
                   </div>
                 </v-alert>
-              </div>
-            </div>
-            <div
-              v-else-if="selectedCamera && previewPoster"
-              class="w-100 h-100 preview-content"
-            >
-              <div
-                class="d-flex justify-center align-center preview-frame preview-stage cx-preview-frame"
-              >
-                <span class="cx-corner cx-tl" aria-hidden="true"></span>
-                <span class="cx-corner cx-tr" aria-hidden="true"></span>
-                <span class="cx-corner cx-bl" aria-hidden="true"></span>
-                <span class="cx-corner cx-br" aria-hidden="true"></span>
-                <span class="cx-preview-grid" aria-hidden="true"></span>
-                <img
-                  :src="previewPoster"
-                  alt=""
-                  class="preview-poster preview-poster-static"
-                />
-                <div class="cx-static-overlay">
-                  <div class="cx-static-badge">LAST FRAME</div>
-                  <div class="cx-static-hint">
-                    上次預覽畫面 · 點選「預覽」開始直播
-                  </div>
-                </div>
               </div>
             </div>
             <div v-else class="text-center text-medium-emphasis cx-empty-state">
@@ -620,7 +569,6 @@
 
 <script setup lang="ts">
 import Hls from "hls.js";
-import { invoke } from "@tauri-apps/api/core";
 import {
   computed,
   nextTick,
@@ -675,9 +623,6 @@ const formData = ref({
 
 const ffmpegDialogOpen = ref(false);
 const previewVideo = ref<HTMLVideoElement | null>(null);
-const previewPoster = ref<string | null>(null);
-const posterCache = new Map<string, string>();
-const isPreviewVisible = ref(false);
 const streamTypeOptions: { title: string; value: StreamType }[] = [
   { title: "副碼流", value: "sub" },
   { title: "主碼流", value: "main" },
@@ -783,39 +728,10 @@ function failPreviewPlayback(sessionId: string | undefined, message: string) {
 
   destroyPreviewPlayer();
   store.markPreviewFailed(sessionId, message);
-  if (sessionId) {
-    store.stopPreview();
+  if (sessionId && selectedCamera.value) {
+    // 只停止失敗的那一路，其他暖流保留在池內。
+    void store.stopStream(selectedCamera.value.id, selectedStreamType.value);
   }
-}
-
-async function loadCachedSnapshot(cameraId: string, force = false) {
-  if (!force && posterCache.has(cameraId)) {
-    if (selectedCamera.value?.id === cameraId) {
-      previewPoster.value = posterCache.get(cameraId) ?? null;
-    }
-    return;
-  }
-
-  try {
-    const dataUrl = await invoke<string | null>("get_camera_snapshot", {
-      cameraId,
-    });
-    if (dataUrl) {
-      posterCache.set(cameraId, dataUrl);
-    } else {
-      posterCache.delete(cameraId);
-    }
-    if (selectedCamera.value?.id === cameraId) {
-      previewPoster.value = dataUrl;
-    }
-  } catch {
-    // 讀取快取失敗時保留目前畫面即可，不影響預覽流程。
-  }
-}
-
-function showCachedFrame(cameraId: string) {
-  previewPoster.value = posterCache.get(cameraId) ?? null;
-  void loadCachedSnapshot(cameraId, true);
 }
 
 watch(
@@ -848,7 +764,9 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => [store.previewUrl, store.previewSessionId] as const,
+  // previewAttachId 每次 startPreview 都會遞增，確保暖流回傳同一個 URL 時
+  // 仍會重新 attach 播放器（selectCamera 已先 destroy 舊播放器）。
+  () => [store.previewUrl, store.previewSessionId, store.previewAttachId] as const,
   async ([previewUrl, sessionId]) => {
     destroyPreviewPlayer();
 
@@ -903,7 +821,6 @@ watch(
 
 function destroyPreviewPlayer() {
   clearPlaybackTimeout();
-  isPreviewVisible.value = false;
   attachedSessionId = null;
 
   if (hls) {
@@ -930,16 +847,10 @@ function applyAudioPreference() {
 }
 
 async function selectCamera(cam: CameraInfo) {
-  const previousId = selectedCamera.value?.id;
   selectedCamera.value = cam;
-  showCachedFrame(cam.id);
+  destroyPreviewPlayer();
   if (autoPreview.value) {
-    // 先停止舊的預覽再啟動新的，避免殘留狀態
-    destroyPreviewPlayer();
-    await store.stopPreview();
-    if (previousId && previousId !== cam.id) {
-      void loadCachedSnapshot(previousId, true);
-    }
+    // 不先 stopPreview：舊暖流留在池內，直接讓後端重用或冷啟動新的一路。
     await store.startPreview(
       cam.address,
       cam.onvif_port,
@@ -949,18 +860,14 @@ async function selectCamera(cam: CameraInfo) {
       cam.id,
     );
   } else {
-    destroyPreviewPlayer();
-    await store.stopPreview();
-    if (previousId && previousId !== cam.id) {
-      void loadCachedSnapshot(previousId, true);
-    }
+    // 只卸載播放器，不動預覽池；按下「預覽」時仍可重用暖流。
+    store.clearStream();
   }
 }
 
 async function handlePreview() {
   if (!selectedCamera.value) return;
   const cam = selectedCamera.value;
-  showCachedFrame(cam.id);
   await store.startPreview(
     cam.address,
     cam.onvif_port,
@@ -974,9 +881,6 @@ async function handlePreview() {
 async function handleStopPreview() {
   destroyPreviewPlayer();
   await store.stopPreview();
-  if (selectedCamera.value) {
-    await loadCachedSnapshot(selectedCamera.value.id, true);
-  }
 }
 
 function onPreviewReady() {
@@ -985,7 +889,6 @@ function onPreviewReady() {
   }
 
   clearPlaybackTimeout();
-  isPreviewVisible.value = true;
   store.markPreviewReady(store.previewSessionId);
   applyAudioPreference();
 
@@ -1064,7 +967,7 @@ async function handleSaveCamera() {
   };
   if (editingCameraId.value) {
     const editedId = editingCameraId.value;
-    posterCache.delete(editedId);
+    const wasSelected = selectedCamera.value?.id === editedId;
     await store.updateCamera(
       editedId,
       formData.value.name,
@@ -1077,9 +980,20 @@ async function handleSaveCamera() {
     if (updated) {
       selectedCamera.value = updated;
     }
-    if (selectedCamera.value?.id === editedId) {
-      previewPoster.value = null;
-      void loadCachedSnapshot(editedId, true);
+    if (wasSelected) {
+      // 後端已停止該攝影機的暖流、前端已清掉快取；重設播放器避免接上舊 URL。
+      destroyPreviewPlayer();
+      store.clearStream();
+      if (autoPreview.value && updated) {
+        await store.startPreview(
+          updated.address,
+          updated.onvif_port,
+          updated.username,
+          updated.password,
+          selectedStreamType.value,
+          updated.id,
+        );
+      }
     }
   } else {
     await store.saveCamera(
@@ -1096,9 +1010,9 @@ async function handleSaveCamera() {
 async function handleDelete(id: string) {
   if (selectedCamera.value?.id === id) {
     selectedCamera.value = null;
-    previewPoster.value = null;
+    destroyPreviewPlayer();
+    store.clearStream();
   }
-  posterCache.delete(id);
   await store.deleteCamera(id);
 }
 
@@ -1222,56 +1136,6 @@ async function copyDiagnoseReport() {
   background: #000;
   position: relative;
   z-index: 1;
-}
-
-.preview-poster {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #000;
-  opacity: 0.5;
-  filter: blur(1px) saturate(0.85);
-  pointer-events: none;
-}
-
-.preview-poster-static {
-  opacity: 0.9;
-  filter: none;
-}
-
-.cx-static-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  padding-bottom: 24px;
-  background: linear-gradient(180deg, transparent 52%, rgba(2, 6, 12, 0.85));
-  pointer-events: none;
-}
-
-.cx-static-badge {
-  font-family: var(--cx-font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.22em;
-  color: var(--cx-cyan);
-  text-shadow: 0 0 12px rgba(34, 211, 238, 0.5);
-}
-
-.cx-static-hint {
-  margin-top: 8px;
-  font-size: 0.8rem;
-  color: var(--cx-muted);
-}
-
-.preview-video-hidden {
-  opacity: 0;
 }
 
 .preview-overlay {
@@ -1567,22 +1431,6 @@ async function copyDiagnoseReport() {
   height: 100%;
   min-height: 260px;
   overflow: hidden;
-}
-
-.cx-boot-poster {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #000;
-  opacity: 0.5;
-  filter: blur(1px) saturate(0.85);
-}
-
-.cx-boot-overlay {
-  position: relative;
-  z-index: 1;
 }
 
 .cx-boot-ring {

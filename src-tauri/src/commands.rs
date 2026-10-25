@@ -1,10 +1,11 @@
 use crate::models::{CameraInfo, DiscoveredCamera, FFmpegStatus, PreviewSession, ScanRange};
-use crate::stream::StreamManager;
+use crate::stream::{StreamKey, StreamPool, StreamRequest};
 use chrono::Utc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use uuid::Uuid;
+
+const PREVIEW_SUPERSEDED: &str = "預覽請求已被較新的操作取代";
 
 /// Tracks the newest preview request so queued requests for cameras that the
 /// user has already switched away from do not start another ffmpeg pipeline.
@@ -145,22 +146,31 @@ pub fn save_camera(
 }
 
 #[tauri::command]
-pub fn delete_camera(id: String) -> Result<Vec<CameraInfo>, String> {
+pub async fn delete_camera(
+    id: String,
+    pool: tauri::State<'_, Arc<StreamPool>>,
+    cancellation: tauri::State<'_, PreviewCancellation>,
+) -> Result<Vec<CameraInfo>, String> {
     let cameras = crate::storage::remove_camera(&id).map_err(|e| e.to_string())?;
-    crate::stream::delete_camera_snapshot(&id);
+    // 先讓進行中的冷啟動失效，再清掉池內暖流；否則冷啟動可能在 stop_camera
+    // 之後才插入，留下已刪除攝影機的串流。
+    cancellation.cancel();
+    pool.stop_camera(&id).await;
     Ok(cameras)
 }
 
 #[tauri::command]
-pub fn update_camera_info(camera: CameraInfo) -> Result<Vec<CameraInfo>, String> {
+pub async fn update_camera_info(
+    camera: CameraInfo,
+    pool: tauri::State<'_, Arc<StreamPool>>,
+    cancellation: tauri::State<'_, PreviewCancellation>,
+) -> Result<Vec<CameraInfo>, String> {
     let cameras = crate::storage::load_cameras().map_err(|e| e.to_string())?;
     let mut updated = camera;
+    let camera_id = updated.id.clone();
     // Preserve created_at and optional fields from the existing record
     if let Some(existing) = cameras.iter().find(|c| c.id == updated.id) {
         updated.created_at = existing.created_at;
-        if existing.address != updated.address || existing.onvif_port != updated.onvif_port {
-            crate::stream::delete_camera_snapshot(&updated.id);
-        }
         if updated.stream_uri.is_none() {
             updated.stream_uri = existing.stream_uri.clone();
         }
@@ -172,7 +182,12 @@ pub fn update_camera_info(camera: CameraInfo) -> Result<Vec<CameraInfo>, String>
         }
     }
     updated.updated_at = Utc::now();
-    crate::storage::update_camera(updated).map_err(|e| e.to_string())
+    let result = crate::storage::update_camera(updated).map_err(|e| e.to_string())?;
+    // 編輯後位址、帳密或設定可能已變；先讓進行中的冷啟動失效，再停止該
+    // 攝影機所有暖流，避免冷啟動在 stop_camera 之後才插入。
+    cancellation.cancel();
+    pool.stop_camera(&camera_id).await;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -184,11 +199,23 @@ pub async fn start_preview(
     stream_type: Option<String>,
     stream_uri: Option<String>,
     has_audio: Option<bool>,
+    video_codec: Option<String>,
     camera_id: Option<String>,
-    state: tauri::State<'_, Arc<Mutex<StreamManager>>>,
+    pool: tauri::State<'_, Arc<StreamPool>>,
     cancellation: tauri::State<'_, PreviewCancellation>,
 ) -> Result<PreviewSession, String> {
     let generation = cancellation.next_generation();
+    let stream_type = stream_type.unwrap_or_else(|| "sub".to_string());
+    let key = StreamKey::new(camera_id.clone(), &address, port, &stream_type);
+
+    // 池內查找必須先於任何 ONVIF／音訊／codec 探測。命中時直接回傳既有
+    // preview_url 與 session，不重啟 ffmpeg。
+    if let Some(session) = pool.lookup(&key).await {
+        if !cancellation.is_current(generation) {
+            return Err(PREVIEW_SUPERSEDED.to_string());
+        }
+        return Ok(session);
+    }
 
     // The frontend caches the RTSP URI per camera/stream after the first
     // successful preview. Re-using it skips the ONVIF round-trip on re-open.
@@ -200,13 +227,7 @@ pub async fn start_preview(
             // of leaving the UI spinning forever.
             tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                crate::camera::get_stream_uri(
-                    &address,
-                    port,
-                    &username,
-                    &password,
-                    stream_type.as_deref().unwrap_or("sub"),
-                ),
+                crate::camera::get_stream_uri(&address, port, &username, &password, &stream_type),
             )
             .await
             .map_err(|_| {
@@ -216,48 +237,59 @@ pub async fn start_preview(
         }
     };
 
+    // 音訊與 codec 探測可以並行；快取提示優先，失敗則維持 None（未知），
+    // 讓前端下次重新探測。
+    let video_codec_hint = crate::stream::normalize_video_codec(video_codec.as_deref());
+    let (has_audio, video_codec) = tokio::join!(
+        async {
+            match has_audio {
+                Some(has_audio) => Some(has_audio),
+                None => crate::stream::probe_has_audio(&rtsp_uri).await,
+            }
+        },
+        async {
+            match video_codec_hint {
+                Some(video_codec) => Some(video_codec),
+                None => crate::stream::probe_video_codec(&rtsp_uri).await,
+            }
+        }
+    );
+
     if !cancellation.is_current(generation) {
-        return Err("預覽請求已被較新的操作取代".to_string());
+        return Err(PREVIEW_SUPERSEDED.to_string());
     }
 
-    let mut manager = state.lock().await;
-    if !cancellation.is_current(generation) {
-        return Err("預覽請求已被較新的操作取代".to_string());
-    }
-
-    manager
-        .start(&rtsp_uri, has_audio, camera_id, generation)
+    let request = StreamRequest {
+        key,
+        rtsp_uri,
+        has_audio,
+        video_codec,
+    };
+    pool.preview_if(request, || cancellation.is_current(generation))
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn stop_preview(
-    state: tauri::State<'_, Arc<Mutex<StreamManager>>>,
+    pool: tauri::State<'_, Arc<StreamPool>>,
     cancellation: tauri::State<'_, PreviewCancellation>,
 ) -> Result<(), String> {
-    let generation = cancellation.cancel();
-    let mut manager = state.lock().await;
-    manager.stop_if_older_than(generation).await;
+    cancellation.cancel();
+    pool.stop_all().await;
     Ok(())
 }
 
+/// 只停止指定攝影機的指定碼流；播放失敗時不應清空其他暖流。
 #[tauri::command]
-pub fn get_camera_snapshot(camera_id: String) -> Result<Option<String>, String> {
-    use base64::Engine;
-
-    let Some(path) = crate::stream::camera_snapshot_path(&camera_id) else {
-        return Ok(None);
-    };
-
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-            Ok(Some(format!("data:image/jpeg;base64,{encoded}")))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("讀取上次畫面失敗：{err}")),
-    }
+pub async fn stop_stream(
+    camera_id: String,
+    stream_type: Option<String>,
+    pool: tauri::State<'_, Arc<StreamPool>>,
+) -> Result<(), String> {
+    let stream_type = stream_type.unwrap_or_else(|| "sub".to_string());
+    pool.stop_stream(&camera_id, &stream_type).await;
+    Ok(())
 }
 
 #[tauri::command]

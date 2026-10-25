@@ -36,7 +36,9 @@ export interface PreviewSession {
   session_id: string;
   preview_url: string;
   stream_uri: string;
-  has_audio: boolean;
+  has_audio: boolean | null;
+  video_codec: string | null;
+  reused: boolean;
 }
 
 export type StreamType = "main" | "sub";
