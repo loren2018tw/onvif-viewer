@@ -60,6 +60,25 @@ sudo apt install -y \
 > 是 H.264 預覽播放的必要解碼外掛。缺少時攝影機可以搜尋、檢測，但預覽會
 > 一直停在「ESTABLISHING UPLINK」。
 
+### Linux 系統相依套件（以 Arch Linux / EndeavourOS 為例）
+
+```bash
+sudo pacman -S --needed \
+  base-devel \
+  webkit2gtk-4.1 \
+  gtk3 \
+  openssl \
+  openssl-3 \
+  librsvg \
+  patchelf \
+  gst-libav \
+  gst-plugins-base \
+  gst-plugins-good \
+  gst-plugins-bad \
+  gst-plugins-ugly \
+  ffmpeg
+```
+
 ## 建置與執行
 
 ### 安裝相依套件
@@ -80,7 +99,13 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-建置產物位於 `src-tauri/target/release/`，安裝包（`.deb` / NSIS）位於 `src-tauri/target/release/bundle/`。
+若在 Arch Linux 本機建置 AppImage，建議使用以下指令（已內建 `NO_STRIP=true` 避免 `linuxdeploy` strip 相容性問題，以及 `PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig` 以相容系統 OpenSSL 4.x 環境）：
+
+```bash
+pnpm tauri:build:appimage
+```
+
+建置產物位於 `src-tauri/target/release/`，安裝包（`.deb` / `.AppImage` / NSIS）位於 `src-tauri/target/release/bundle/`。
 
 ## 專案結構
 

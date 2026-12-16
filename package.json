@@ -7,7 +7,8 @@
     "dev": "vite --config frontend/vite.config.ts",
     "build": "vite --config frontend/vite.config.ts build",
     "preview": "vite --config frontend/vite.config.ts preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "tauri:build:appimage": "PKG_CONFIG_PATH=\"/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}\" NO_STRIP=true tauri build --bundles appimage"
   },
   "dependencies": {
     "vue": "^3.5.0",
