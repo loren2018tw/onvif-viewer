@@ -285,17 +285,19 @@ pub async fn start_preview(
     stream_uri: Option<String>,
     has_audio: Option<bool>,
     video_codec: Option<String>,
+    include_audio: Option<bool>,
     camera_id: Option<String>,
     pool: tauri::State<'_, Arc<StreamPool>>,
     cancellation: tauri::State<'_, PreviewCancellation>,
 ) -> Result<PreviewSession, String> {
     let generation = cancellation.next_generation();
     let stream_type = stream_type.unwrap_or_else(|| "sub".to_string());
+    let include_audio = include_audio.unwrap_or(false);
     let key = StreamKey::new(camera_id.clone(), &address, port, &stream_type);
 
     // 池內查找必須先於任何 ONVIF／音訊／codec 探測。命中時直接回傳既有
     // preview_url 與 session，不重啟 ffmpeg。
-    if let Some(session) = pool.lookup(&key).await {
+    if let Some(session) = pool.lookup(&key, include_audio).await {
         if !cancellation.is_current(generation) {
             return Err(PREVIEW_SUPERSEDED.to_string());
         }
@@ -349,6 +351,7 @@ pub async fn start_preview(
         rtsp_uri,
         has_audio,
         video_codec,
+        include_audio,
     };
     pool.preview_if(request, || cancellation.is_current(generation))
         .await

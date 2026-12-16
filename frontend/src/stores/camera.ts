@@ -25,6 +25,7 @@ export const useCameraStore = defineStore("camera", () => {
   const previewSessionId = ref<string | null>(null);
   const previewHasAudio = ref<boolean | null>(null);
   const previewReused = ref(false);
+  const previewAudioIncluded = ref(false);
   // Monotonic nonce: every startPreview triggers a fresh player attach even
   // when the warm stream returns the same URL/session id.
   const previewAttachId = ref(0);
@@ -78,6 +79,7 @@ export const useCameraStore = defineStore("camera", () => {
     previewSessionId.value = null;
     previewHasAudio.value = null;
     previewReused.value = false;
+    previewAudioIncluded.value = false;
     audioEnabled.value = false;
     isPreviewing.value = false;
     isLoadingStream.value = false;
@@ -259,6 +261,7 @@ export const useCameraStore = defineStore("camera", () => {
     password: string,
     streamType: StreamType = "sub",
     cameraId?: string,
+    includeAudio = false,
   ) {
     const requestId = ++previewRequestId;
     const cacheKey = cameraId ? previewCacheKey(cameraId, streamType) : null;
@@ -270,6 +273,7 @@ export const useCameraStore = defineStore("camera", () => {
     previewSessionId.value = null;
     previewHasAudio.value = null;
     previewReused.value = false;
+    previewAudioIncluded.value = false;
     audioEnabled.value = false;
     isPreviewing.value = false;
     isLoadingStream.value = true;
@@ -284,6 +288,7 @@ export const useCameraStore = defineStore("camera", () => {
         streamUri: useCache ? (cached?.streamUri ?? null) : null,
         hasAudio: useCache ? (cached?.hasAudio ?? null) : null,
         videoCodec: useCache ? (cached?.videoCodec ?? null) : null,
+        includeAudio,
         cameraId: cameraId ?? null,
       });
 
@@ -313,6 +318,9 @@ export const useCameraStore = defineStore("camera", () => {
       currentStreamUri.value = preview.stream_uri;
       previewHasAudio.value = preview.has_audio;
       previewReused.value = preview.reused;
+      previewAudioIncluded.value = preview.audio_included;
+      audioEnabled.value =
+        includeAudio && preview.audio_included && preview.has_audio !== false;
       console.info(
         `[preview] ${cameraId ?? `${address}:${port}`} ${streamType}: ${
           preview.reused ? "暖流重用" : "冷啟動"
@@ -444,6 +452,7 @@ export const useCameraStore = defineStore("camera", () => {
     previewSessionId,
     previewHasAudio,
     previewReused,
+    previewAudioIncluded,
     previewAttachId,
     audioEnabled,
     isPreviewing,

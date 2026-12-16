@@ -792,8 +792,28 @@ const streamTypeOptions: { title: string; value: StreamType }[] = [
 const audioPlaybackEnabled = computed({
   get: () => store.audioEnabled,
   set: (value: boolean) => {
-    store.setAudioEnabled(value);
-    applyAudioPreference();
+    if (!value) {
+      store.setAudioEnabled(false);
+      applyAudioPreference();
+      return;
+    }
+    if (store.previewAudioIncluded) {
+      store.setAudioEnabled(true);
+      applyAudioPreference();
+      return;
+    }
+    const cam = selectedCamera.value;
+    if (!cam) return;
+    destroyPreviewPlayer();
+    void store.startPreview(
+      cam.address,
+      cam.onvif_port,
+      cam.username,
+      cam.password,
+      selectedStreamType.value,
+      cam.id,
+      true,
+    );
   },
 });
 const filteredSavedCameras = computed(() => {

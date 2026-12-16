@@ -14,6 +14,7 @@ pub struct PreviewSession {
     pub stream_uri: String,
     pub has_audio: Option<bool>,
     pub video_codec: Option<String>,
+    pub audio_included: bool,
     pub reused: bool,
 }
 

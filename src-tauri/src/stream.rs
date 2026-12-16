@@ -76,6 +76,7 @@ pub struct StreamRequest {
     pub rtsp_uri: String,
     pub has_audio: Option<bool>,
     pub video_codec: Option<String>,
+    pub include_audio: bool,
 }
 
 struct StreamResources {
@@ -212,6 +213,7 @@ impl RealStreamFactory {
         let mut ffmpeg = match spawn_hls_ffmpeg(
             &request.rtsp_uri,
             request.video_codec.as_deref(),
+            request.include_audio,
             &segment_pattern,
             &playlist_path,
             &ffmpeg_log_path,
@@ -265,6 +267,7 @@ impl RealStreamFactory {
                 stream_uri: request.rtsp_uri,
                 has_audio: request.has_audio,
                 video_codec: request.video_codec,
+                audio_included: request.include_audio,
                 reused: false,
             },
             resources: StreamResources {
@@ -312,7 +315,10 @@ impl PoolInner {
         sequence
     }
 
-    fn touch(&mut self, key: &StreamKey) -> Option<PreviewSession> {
+    fn touch(&mut self, key: &StreamKey, include_audio: bool) -> Option<PreviewSession> {
+        if self.streams.get(key)?.session.audio_included != include_audio {
+            return None;
+        }
         let sequence = self.next_sequence();
         let stream = self.streams.get_mut(key)?;
         stream.last_used = sequence;
@@ -357,9 +363,9 @@ impl StreamPool {
 
     /// 只查池並更新 LRU，不做任何網路探測。呼叫端必須先查池，再解析
     /// ONVIF／音訊／codec，確保暖流重用不會多花探測時間。
-    pub async fn lookup(&self, key: &StreamKey) -> Option<PreviewSession> {
+    pub async fn lookup(&self, key: &StreamKey, include_audio: bool) -> Option<PreviewSession> {
         let mut inner = self.inner.lock().await;
-        inner.touch(key)
+        inner.touch(key, include_audio)
     }
 
     /// 池內命中回傳 `reused = true`；否則淘汰 LRU 後啟動新的一路。
@@ -380,7 +386,7 @@ impl StreamPool {
         // 短鎖查詢：命中立刻回傳，不等待 start_lock。
         {
             let mut inner = self.inner.lock().await;
-            if let Some(session) = inner.touch(&request.key) {
+            if let Some(session) = inner.touch(&request.key, request.include_audio) {
                 return Ok(session);
             }
         }
@@ -398,11 +404,11 @@ impl StreamPool {
         }
 
         // 等待 start_lock 期間，其他冷啟動可能已完成並插入同一個 key。
-        // 先把 LRU victim 從 inner 移除，停止工作留到鎖外。
+        // 若音訊設定不同，先移除同 key 舊暖流再檢查池容量，避免誤淘汰其他攝影機。
         let victims = {
             let mut inner = self.inner.lock().await;
 
-            if let Some(session) = inner.touch(&request.key) {
+            if let Some(session) = inner.touch(&request.key, request.include_audio) {
                 return Ok(session);
             }
 
@@ -411,6 +417,9 @@ impl StreamPool {
             }
 
             let mut victims = Vec::new();
+            if let Some(stale) = inner.streams.remove(&request.key) {
+                victims.push(stale);
+            }
             while inner.streams.len() >= MAX_POOL_STREAMS {
                 let Some(victim) = inner.oldest_key() else {
                     break;
@@ -579,9 +588,22 @@ pub fn normalize_video_codec(codec: Option<&str>) -> Option<String> {
         .map(|codec| codec.to_ascii_lowercase())
 }
 
+/// 預設預覽採純視訊單軌（`-an`）避免雙軌 MSE 切換死鎖；僅在使用者開啟聲音時混流 AAC。
+fn audio_stream_args(include_audio: bool) -> (&'static [&'static str], &'static [&'static str]) {
+    if include_audio {
+        (
+            &["-map", "0:v:0", "-map", "0:a:0?"],
+            &["-c:a", "aac", "-ar", "48000", "-b:a", "128k"],
+        )
+    } else {
+        (&["-map", "0:v:0", "-an"], &[])
+    }
+}
+
 fn spawn_hls_ffmpeg(
     rtsp_uri: &str,
     video_codec: Option<&str>,
+    include_audio: bool,
     segment_pattern: &StdPath,
     playlist_path: &StdPath,
     log_path: &StdPath,
@@ -589,25 +611,14 @@ fn spawn_hls_ffmpeg(
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-hide_banner", "-loglevel", "error"]);
 
-    ffmpeg.args([
-        "-rtsp_transport",
-        "tcp",
-        "-i",
-        rtsp_uri,
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-    ]);
+    let (map_args, audio_codec_args) = audio_stream_args(include_audio);
+
+    ffmpeg.args(["-rtsp_transport", "tcp", "-i", rtsp_uri]);
+    ffmpeg.args(map_args);
     ffmpeg.args(video_encoder_args(video_codec));
+    ffmpeg.args(audio_codec_args);
     ffmpeg
         .args([
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-b:a",
-            "128k",
             "-f",
             "hls",
             "-hls_time",
@@ -656,7 +667,7 @@ pub fn probe_mode_description() -> &'static str {
 }
 
 pub fn preview_pipeline_description() -> &'static str {
-    "3 路預覽池（LRU 淘汰）；H.264 直接 copy，HEVC／其他轉 libx264"
+    "3 路預覽池（LRU 淘汰）；H.264 直接 copy，HEVC／其他轉 libx264；預設純視訊、按需啟用音訊"
 }
 
 pub async fn probe_has_audio(rtsp_uri: &str) -> Option<bool> {
@@ -930,6 +941,7 @@ mod tests {
                         stream_uri: request.rtsp_uri,
                         has_audio: request.has_audio,
                         video_codec: request.video_codec,
+                        audio_included: request.include_audio,
                         reused: false,
                     },
                     resources: StreamResources {
@@ -955,6 +967,7 @@ mod tests {
             rtsp_uri: "rtsp://fake/stream".to_string(),
             has_audio: Some(true),
             video_codec: Some("h264".to_string()),
+            include_audio: false,
         }
     }
 
@@ -986,7 +999,7 @@ mod tests {
         let key = camera_key("camera-a", "sub");
 
         pool.preview(request(key.clone())).await.unwrap();
-        let cached = pool.lookup(&key).await.unwrap();
+        let cached = pool.lookup(&key, false).await.unwrap();
 
         assert!(cached.reused);
         assert_eq!(factory.start_count(), 1);
@@ -1009,7 +1022,7 @@ mod tests {
         gate.entered.notified().await;
 
         // 冷啟動卡在 factory 時，暖流查詢仍必須立刻完成，不能等 start_lock。
-        let looked_up = timeout(Duration::from_millis(100), pool.lookup(&warm_key)).await;
+        let looked_up = timeout(Duration::from_millis(100), pool.lookup(&warm_key, false)).await;
         assert!(looked_up.is_ok(), "warm lookup was blocked by cold start");
         assert!(looked_up.unwrap().is_some());
 
@@ -1292,5 +1305,59 @@ mod tests {
         );
         assert_eq!(normalize_video_codec(Some("   ")), None);
         assert_eq!(normalize_video_codec(None), None);
+    }
+
+    #[test]
+    fn default_audio_args_strip_audio_track() {
+        let (map_args, codec_args) = audio_stream_args(false);
+
+        assert!(map_args.contains(&"-an"));
+        assert!(!map_args.contains(&"0:a:0?"));
+        assert!(!codec_args.contains(&"aac"));
+    }
+
+    #[test]
+    fn enabled_audio_args_map_and_encode_aac() {
+        let (map_args, codec_args) = audio_stream_args(true);
+
+        assert!(map_args.contains(&"0:a:0?"));
+        assert!(!map_args.contains(&"-an"));
+        assert!(codec_args.windows(2).any(|pair| pair == ["-c:a", "aac"]));
+    }
+
+    #[tokio::test]
+    async fn toggling_include_audio_replaces_same_key_without_evicting_other_streams() {
+        let factory = FakeFactory::default();
+        let pool = pool_with(&factory);
+        let a = camera_key("camera-a", "sub");
+        let b = camera_key("camera-b", "sub");
+        let c = camera_key("camera-c", "sub");
+
+        let s1 = pool.preview(request(a.clone())).await.unwrap();
+        assert!(!s1.audio_included);
+        pool.preview(request(b.clone())).await.unwrap();
+        pool.preview(request(c.clone())).await.unwrap();
+
+        // 切換為含音訊：應只取代 camera-a，不淘汰 B 與 C。
+        let mut req_a_audio = request(a.clone());
+        req_a_audio.include_audio = true;
+        let s2 = pool.preview(req_a_audio).await.unwrap();
+        assert!(s2.audio_included);
+        assert!(!s2.reused);
+        assert_ne!(s1.session_id, s2.session_id);
+        assert_eq!(pool.len().await, MAX_POOL_STREAMS);
+        assert_eq!(factory.stopped(), vec![a.clone()]);
+
+        let keys = pool.keys().await;
+        assert!(keys.contains(&a));
+        assert!(keys.contains(&b));
+        assert!(keys.contains(&c));
+
+        // 切回預設無音訊：應再度取代 camera-a，B 與 C 依然保留。
+        let s3 = pool.preview(request(a.clone())).await.unwrap();
+        assert!(!s3.audio_included);
+        assert!(!s3.reused);
+        assert_eq!(factory.stopped(), vec![a.clone(), a]);
+        assert_eq!(pool.len().await, MAX_POOL_STREAMS);
     }
 }

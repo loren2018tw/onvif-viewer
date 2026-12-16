@@ -38,6 +38,7 @@ export interface PreviewSession {
   stream_uri: string;
   has_audio: boolean | null;
   video_codec: string | null;
+  audio_included: boolean;
   reused: boolean;
 }
 
