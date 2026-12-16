@@ -8,6 +8,7 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(stream_pool)
         .manage(onvif_viewer_lib::PreviewCancellation::default())
         .invoke_handler(tauri::generate_handler![
@@ -18,6 +19,9 @@ fn main() {
             onvif_viewer_lib::save_camera,
             onvif_viewer_lib::delete_camera,
             onvif_viewer_lib::update_camera_info,
+            onvif_viewer_lib::backup_cameras,
+            onvif_viewer_lib::preview_restore_cameras,
+            onvif_viewer_lib::restore_cameras,
             onvif_viewer_lib::test_camera_connection,
             onvif_viewer_lib::diagnose_camera,
             onvif_viewer_lib::start_preview,

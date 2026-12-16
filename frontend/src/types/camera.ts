@@ -42,3 +42,32 @@ export interface PreviewSession {
 }
 
 export type StreamType = "main" | "sub";
+
+export type RestoreMode = "merge" | "overwrite";
+
+export interface BackupResult {
+  file_path: string;
+  count: number;
+}
+
+export interface RestorePreview {
+  file_path: string;
+  exported_at: string | null;
+  is_legacy_format: boolean;
+  backup_count: number;
+  current_count: number;
+  merge_added: number;
+  merge_updated: number;
+  merge_kept: number;
+  overwrite_removed: number;
+  overwrite_loaded: number;
+}
+
+export interface RestoreResult {
+  cameras: CameraInfo[];
+  mode: RestoreMode;
+  added: number;
+  updated: number;
+  removed: number;
+  total: number;
+}

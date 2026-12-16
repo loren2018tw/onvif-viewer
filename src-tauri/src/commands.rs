@@ -1,8 +1,13 @@
-use crate::models::{CameraInfo, DiscoveredCamera, FFmpegStatus, PreviewSession, ScanRange};
+use crate::models::{
+    BackupResult, CameraInfo, DiscoveredCamera, FFmpegStatus, PreviewSession, RestoreMode,
+    RestorePreview, RestoreResult, ScanRange,
+};
 use crate::stream::{StreamKey, StreamPool, StreamRequest};
 use chrono::Utc;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 const PREVIEW_SUPERSEDED: &str = "預覽請求已被較新的操作取代";
@@ -187,6 +192,86 @@ pub async fn update_camera_info(
     // 攝影機所有暖流，避免冷啟動在 stop_camera 之後才插入。
     cancellation.cancel();
     pool.stop_camera(&camera_id).await;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn backup_cameras(app: tauri::AppHandle) -> Result<Option<BackupResult>, String> {
+    let cameras = crate::storage::load_cameras().map_err(|e| e.to_string())?;
+    if cameras.is_empty() {
+        return Err("目前沒有已儲存的攝影機可備份".to_string());
+    }
+
+    let default_name = format!(
+        "onvif-viewer-backup-{}.json",
+        chrono::Local::now().format("%Y%m%d")
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("備份已儲存攝影機")
+        .set_file_name(&default_name)
+        .add_filter("JSON 備份檔", &["json"])
+        .save_file(move |file_path| {
+            let _ = tx.send(file_path);
+        });
+
+    let Some(file_path) = rx.await.map_err(|_| "檔案對話框已中斷".to_string())? else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("無法取得檔案路徑：{e}"))?;
+
+    crate::storage::export_backup_to_path(&path, &cameras).map_err(|e| e.to_string())?;
+
+    Ok(Some(BackupResult {
+        file_path: path.to_string_lossy().to_string(),
+        count: cameras.len(),
+    }))
+}
+
+#[tauri::command]
+pub async fn preview_restore_cameras(
+    app: tauri::AppHandle,
+) -> Result<Option<RestorePreview>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("選擇攝影機備份檔")
+        .add_filter("JSON 備份檔", &["json"])
+        .pick_file(move |file_path| {
+            let _ = tx.send(file_path);
+        });
+
+    let Some(file_path) = rx.await.map_err(|_| "檔案對話框已中斷".to_string())? else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("無法取得檔案路徑：{e}"))?;
+
+    let parsed = crate::storage::read_and_parse_backup(&path).map_err(|e| e.to_string())?;
+    let current = crate::storage::load_cameras().map_err(|e| e.to_string())?;
+    Ok(Some(crate::storage::compute_restore_preview(
+        &current,
+        &parsed,
+        path.to_string_lossy().to_string(),
+    )))
+}
+
+#[tauri::command]
+pub async fn restore_cameras(
+    file_path: String,
+    mode: RestoreMode,
+    pool: tauri::State<'_, Arc<StreamPool>>,
+    cancellation: tauri::State<'_, PreviewCancellation>,
+) -> Result<RestoreResult, String> {
+    let result = crate::storage::restore_cameras_from_path(Path::new(&file_path), mode)
+        .map_err(|e| e.to_string())?;
+    // 整批還原後清單與憑證可能已變更，一律取消進行中的冷啟動並清空預覽池。
+    cancellation.cancel();
+    pool.stop_all().await;
     Ok(result)
 }
 

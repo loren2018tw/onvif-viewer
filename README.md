@@ -68,7 +68,6 @@ sudo pacman -S --needed \
   webkit2gtk-4.1 \
   gtk3 \
   openssl \
-  openssl-3 \
   librsvg \
   patchelf \
   gst-libav \
@@ -99,7 +98,7 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-若在 Arch Linux 本機建置 AppImage，建議使用以下指令（已內建 `NO_STRIP=true` 避免 `linuxdeploy` strip 相容性問題，以及 `PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig` 以相容系統 OpenSSL 4.x 環境）：
+若在 Arch Linux 本機建置 AppImage，建議使用以下指令（已內建 `NO_STRIP=true` 以避免 `linuxdeploy` 與較新版 glibc/binutils 的 strip 相容性問題）：
 
 ```bash
 pnpm tauri:build:appimage

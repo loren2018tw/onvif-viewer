@@ -22,6 +22,34 @@
             >
               <v-icon>mdi-plus</v-icon>
             </v-btn>
+            <v-menu location="bottom end">
+              <template #activator="{ props: menuProps }">
+                <v-btn
+                  v-bind="menuProps"
+                  icon
+                  size="small"
+                  class="ml-1"
+                  aria-label="更多操作"
+                  title="備份與還原"
+                >
+                  <v-icon>mdi-dots-vertical</v-icon>
+                </v-btn>
+              </template>
+              <v-list density="compact">
+                <v-list-item
+                  prepend-icon="mdi-content-save-outline"
+                  title="備份已儲存攝影機"
+                  :disabled="store.cameras.length === 0 || isBackingUp"
+                  @click="handleBackupCameras"
+                />
+                <v-list-item
+                  prepend-icon="mdi-restore"
+                  title="還原攝影機備份檔"
+                  :disabled="isRestoring"
+                  @click="handleSelectRestoreFile"
+                />
+              </v-list>
+            </v-menu>
           </div>
 
           <!-- Saved cameras -->
@@ -419,6 +447,20 @@
       </template>
     </v-snackbar>
 
+    <!-- Backup / Restore result snackbar -->
+    <v-snackbar
+      v-model="showBackupRestoreSnackbar"
+      color="success"
+      timeout="7000"
+    >
+      {{ backupRestoreMessage }}
+      <template #actions>
+        <v-btn variant="text" @click="showBackupRestoreSnackbar = false">
+          關閉
+        </v-btn>
+      </template>
+    </v-snackbar>
+
     <!-- FFmpeg not installed dialog -->
     <v-dialog v-model="ffmpegDialogOpen" max-width="500">
       <v-card class="glass-panel cx-dialog">
@@ -564,6 +606,73 @@
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <!-- Restore camera backup dialog -->
+    <v-dialog v-model="restoreDialogOpen" max-width="560">
+      <v-card v-if="restorePreview" class="glass-panel cx-dialog">
+        <v-card-title class="d-flex align-center">
+          <v-icon class="mr-2" color="primary">mdi-restore</v-icon>
+          還原攝影機備份檔
+        </v-card-title>
+        <v-card-text>
+          <div class="text-body-2 mb-2">
+            <span class="text-medium-emphasis">備份檔：</span>
+            <code style="word-break: break-all">{{ restorePreview.file_path }}</code>
+          </div>
+          <div class="text-body-2 mb-2">
+            <span class="text-medium-emphasis">備份時間：</span>
+            {{
+              restorePreview.exported_at
+                ? formatBackupTimestamp(restorePreview.exported_at)
+                : "未記錄（相容舊版 cameras.json）"
+            }}
+          </div>
+          <div class="text-body-2 mb-4">
+            <span class="text-medium-emphasis">台數資訊：</span>
+            備份檔共 <b>{{ restorePreview.backup_count }}</b> 台／目前本機共
+            <b>{{ restorePreview.current_count }}</b> 台
+          </div>
+
+          <v-radio-group v-model="restoreMode" density="compact" class="mb-2">
+            <v-radio
+              value="merge"
+              label="合併（保留現有清單，重複位址與連接埠以備份更新）"
+            />
+            <v-radio
+              value="overwrite"
+              label="完整覆蓋（清空現有清單並完全取代為備份內容）"
+            />
+          </v-radio-group>
+
+          <v-alert
+            :type="restoreSummary.alertType"
+            variant="tonal"
+            density="compact"
+            class="mb-3"
+          >
+            {{ restoreSummary.text }}
+          </v-alert>
+
+          <div class="text-caption text-medium-emphasis">
+            執行還原時會自動停止目前預覽並清空預覽池。
+          </div>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn :disabled="isRestoring" @click="restoreDialogOpen = false">
+            取消
+          </v-btn>
+          <v-btn
+            :color="restoreMode === 'overwrite' ? 'warning' : 'primary'"
+            :loading="isRestoring"
+            :disabled="!canConfirmRestore"
+            @click="handleConfirmRestore"
+          >
+            確認還原
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-container>
 </template>
 
@@ -578,7 +687,13 @@ import {
   watch,
 } from "vue";
 import { useCameraStore } from "@/stores/camera";
-import type { CameraInfo, DiscoveredCamera, StreamType } from "@/types/camera";
+import type {
+  CameraInfo,
+  DiscoveredCamera,
+  RestoreMode,
+  RestorePreview,
+  StreamType,
+} from "@/types/camera";
 
 const store = useCameraStore();
 
@@ -622,6 +737,53 @@ const formData = ref({
 });
 
 const ffmpegDialogOpen = ref(false);
+const isBackingUp = ref(false);
+const isRestoring = ref(false);
+const restoreDialogOpen = ref(false);
+const restorePreview = ref<RestorePreview | null>(null);
+const restoreMode = ref<RestoreMode>("merge");
+const showBackupRestoreSnackbar = ref(false);
+const backupRestoreMessage = ref("");
+const canConfirmRestore = computed(() => {
+  if (!restorePreview.value) return false;
+  if (restoreMode.value === "merge" && restorePreview.value.backup_count === 0) {
+    return false;
+  }
+  return true;
+});
+const restoreSummary = computed<{
+  alertType: "info" | "warning" | "error";
+  text: string;
+}>(() => {
+  const preview = restorePreview.value;
+  if (!preview) {
+    return { alertType: "info", text: "" };
+  }
+  if (restoreMode.value === "merge") {
+    if (preview.backup_count === 0) {
+      return {
+        alertType: "warning",
+        text: "此攝影機備份檔內沒有任何攝影機，合併模式無可還原項目。",
+      };
+    }
+    const finalTotal =
+      preview.merge_added + preview.merge_updated + preview.merge_kept;
+    return {
+      alertType: "info",
+      text: `合併預覽：新增 ${preview.merge_added} 台、更新 ${preview.merge_updated} 台、保留現有 ${preview.merge_kept} 台（還原後共 ${finalTotal} 台）。`,
+    };
+  }
+  if (preview.backup_count === 0) {
+    return {
+      alertType: "error",
+      text: `警告：此攝影機備份檔為空清單，完整覆蓋將清空全部現有 ${preview.current_count} 台已儲存攝影機！`,
+    };
+  }
+  return {
+    alertType: "warning",
+    text: `完整覆蓋預覽：將移除現有 ${preview.overwrite_removed} 台，並載入備份檔中的 ${preview.overwrite_loaded} 台。`,
+  };
+});
 const previewVideo = ref<HTMLVideoElement | null>(null);
 const streamTypeOptions: { title: string; value: StreamType }[] = [
   { title: "副碼流", value: "sub" },
@@ -1044,6 +1206,66 @@ async function handleDiagnose() {
 async function copyDiagnoseReport() {
   await navigator.clipboard.writeText(diagnoseReport.value);
   showCopySuccess.value = true;
+}
+
+function formatBackupTimestamp(isoString: string) {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return isoString;
+  }
+  return date.toLocaleString();
+}
+
+async function handleBackupCameras() {
+  isBackingUp.value = true;
+  try {
+    const result = await store.backupCameras();
+    if (result) {
+      backupRestoreMessage.value = `已備份 ${result.count} 台攝影機至 ${result.file_path}（檔案內含明文密碼，請妥善保管）`;
+      showBackupRestoreSnackbar.value = true;
+    }
+  } finally {
+    isBackingUp.value = false;
+  }
+}
+
+async function handleSelectRestoreFile() {
+  isRestoring.value = true;
+  try {
+    const preview = await store.previewRestoreCameras();
+    if (preview) {
+      restorePreview.value = preview;
+      restoreMode.value = "merge";
+      restoreDialogOpen.value = true;
+    }
+  } finally {
+    isRestoring.value = false;
+  }
+}
+
+async function handleConfirmRestore() {
+  if (!restorePreview.value) return;
+  isRestoring.value = true;
+  try {
+    const result = await store.restoreCameras(
+      restorePreview.value.file_path,
+      restoreMode.value,
+    );
+    if (result) {
+      selectedCamera.value = null;
+      destroyPreviewPlayer();
+      leftTab.value = "saved";
+      restoreDialogOpen.value = false;
+      restorePreview.value = null;
+      backupRestoreMessage.value =
+        result.mode === "merge"
+          ? `還原完成（合併）：新增 ${result.added} 台、更新 ${result.updated} 台，目前共 ${result.total} 台。`
+          : `還原完成（完整覆蓋）：已移除原 ${result.removed} 台，載入 ${result.total} 台。`;
+      showBackupRestoreSnackbar.value = true;
+    }
+  } finally {
+    isRestoring.value = false;
+  }
 }
 </script>
 

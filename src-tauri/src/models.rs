@@ -56,3 +56,40 @@ pub struct StreamInfo {
     pub width: u32,
     pub height: u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    Merge,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupResult {
+    pub file_path: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestorePreview {
+    pub file_path: String,
+    pub exported_at: Option<DateTime<Utc>>,
+    pub is_legacy_format: bool,
+    pub backup_count: usize,
+    pub current_count: usize,
+    pub merge_added: usize,
+    pub merge_updated: usize,
+    pub merge_kept: usize,
+    pub overwrite_removed: usize,
+    pub overwrite_loaded: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub cameras: Vec<CameraInfo>,
+    pub mode: RestoreMode,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub total: usize,
+}

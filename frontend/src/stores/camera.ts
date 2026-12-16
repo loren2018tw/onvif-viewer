@@ -2,11 +2,15 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BackupResult,
   CameraInfo,
   DiscoveredCamera,
   ScanRange,
   FFmpegStatus,
   PreviewSession,
+  RestoreMode,
+  RestorePreview,
+  RestoreResult,
   StreamType,
 } from "@/types/camera";
 
@@ -388,6 +392,47 @@ export const useCameraStore = defineStore("camera", () => {
     }
   }
 
+  async function backupCameras(): Promise<BackupResult | null> {
+    try {
+      error.value = null;
+      return await invoke<BackupResult | null>("backup_cameras");
+    } catch (e) {
+      error.value = String(e);
+      return null;
+    }
+  }
+
+  async function previewRestoreCameras(): Promise<RestorePreview | null> {
+    try {
+      error.value = null;
+      return await invoke<RestorePreview | null>("preview_restore_cameras");
+    } catch (e) {
+      error.value = String(e);
+      return null;
+    }
+  }
+
+  async function restoreCameras(
+    filePath: string,
+    mode: RestoreMode,
+  ): Promise<RestoreResult | null> {
+    try {
+      error.value = null;
+      const result = await invoke<RestoreResult>("restore_cameras", {
+        filePath,
+        mode,
+      });
+      previewRequestId += 1;
+      previewCache.clear();
+      clearPreviewState();
+      cameras.value = result.cameras;
+      return result;
+    } catch (e) {
+      error.value = String(e);
+      return null;
+    }
+  }
+
   return {
     cameras,
     discoveredCameras,
@@ -422,5 +467,8 @@ export const useCameraStore = defineStore("camera", () => {
     clearStream,
     clearError,
     checkFFmpeg,
+    backupCameras,
+    previewRestoreCameras,
+    restoreCameras,
   };
 });
