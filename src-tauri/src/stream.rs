@@ -28,7 +28,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// 預覽池最多保留的暖流數量。
-pub const MAX_POOL_STREAMS: usize = 3;
+pub const MAX_POOL_STREAMS: usize = 8;
 
 /// 預覽池的識別鍵。已儲存攝影機以 `(camera_id, stream_type)` 區分；沒有
 /// `camera_id` 的臨時預覽則以 `(address:port, stream_type)` 區分。
@@ -333,7 +333,7 @@ impl PoolInner {
     }
 }
 
-/// 最多三路的預覽池。池內命中直接回傳既有工作階段；冷啟動才解析 RTSP／
+/// 最多八路的預覽池。池內命中直接回傳既有工作階段；冷啟動才解析 RTSP／
 /// 音訊／codec 並啟動新的 ffmpeg。LRU 使用單調序號，不依賴 wall-clock。
 pub struct StreamPool {
     inner: Mutex<PoolInner>,
@@ -667,7 +667,7 @@ pub fn probe_mode_description() -> &'static str {
 }
 
 pub fn preview_pipeline_description() -> &'static str {
-    "3 路預覽池（LRU 淘汰）；H.264 直接 copy，HEVC／其他轉 libx264；預設純視訊、按需啟用音訊"
+    "8 路預覽池（LRU 淘汰）；H.264 直接 copy，HEVC／其他轉 libx264；預設純視訊、按需啟用音訊"
 }
 
 pub async fn probe_has_audio(rtsp_uri: &str) -> Option<bool> {
@@ -1069,41 +1069,44 @@ mod tests {
     async fn lru_evicts_least_recently_used_stream() {
         let factory = FakeFactory::default();
         let pool = pool_with(&factory);
-        let a = camera_key("camera-a", "sub");
-        let b = camera_key("camera-b", "sub");
-        let c = camera_key("camera-c", "sub");
-        let d = camera_key("camera-d", "sub");
+        let initial_keys: Vec<StreamKey> = (0..MAX_POOL_STREAMS)
+            .map(|index| camera_key(&format!("camera-{index}"), "sub"))
+            .collect();
+        let extra = camera_key("camera-extra", "sub");
 
-        pool.preview(request(a.clone())).await.unwrap();
-        pool.preview(request(b.clone())).await.unwrap();
-        pool.preview(request(c.clone())).await.unwrap();
-        // A 再次被檢視，B 成為最久沒看的一路。
-        pool.preview(request(a.clone())).await.unwrap();
-        pool.preview(request(d.clone())).await.unwrap();
+        for key in &initial_keys {
+            pool.preview(request(key.clone())).await.unwrap();
+        }
+        // camera-0 再次被檢視，camera-1 成為最久沒看的一路。
+        pool.preview(request(initial_keys[0].clone())).await.unwrap();
+        pool.preview(request(extra.clone())).await.unwrap();
 
         let keys = pool.keys().await;
-        assert!(keys.contains(&a));
-        assert!(!keys.contains(&b));
-        assert!(keys.contains(&c));
-        assert!(keys.contains(&d));
+        assert!(keys.contains(&initial_keys[0]));
+        assert!(!keys.contains(&initial_keys[1]));
+        for key in &initial_keys[2..] {
+            assert!(keys.contains(key));
+        }
+        assert!(keys.contains(&extra));
         assert_eq!(pool.len().await, MAX_POOL_STREAMS);
-        assert_eq!(factory.start_count(), 4);
-        assert_eq!(factory.stopped(), vec![b]);
+        assert_eq!(factory.start_count(), MAX_POOL_STREAMS + 1);
+        assert_eq!(factory.stopped(), vec![initial_keys[1].clone()]);
     }
 
     #[tokio::test]
     async fn pool_never_exceeds_max_streams() {
         let factory = FakeFactory::default();
         let pool = pool_with(&factory);
+        let total_requests = MAX_POOL_STREAMS + 2;
 
-        for index in 0..5 {
+        for index in 0..total_requests {
             let key = camera_key(&format!("camera-{index}"), "sub");
             pool.preview(request(key)).await.unwrap();
             assert!(pool.len().await <= MAX_POOL_STREAMS);
         }
 
         assert_eq!(pool.len().await, MAX_POOL_STREAMS);
-        assert_eq!(factory.start_count(), 5);
+        assert_eq!(factory.start_count(), total_requests);
         assert_eq!(factory.stop_count(), 2);
     }
 
@@ -1329,35 +1332,38 @@ mod tests {
     async fn toggling_include_audio_replaces_same_key_without_evicting_other_streams() {
         let factory = FakeFactory::default();
         let pool = pool_with(&factory);
-        let a = camera_key("camera-a", "sub");
-        let b = camera_key("camera-b", "sub");
-        let c = camera_key("camera-c", "sub");
+        let target = camera_key("camera-0", "sub");
+        let others: Vec<StreamKey> = (1..MAX_POOL_STREAMS)
+            .map(|index| camera_key(&format!("camera-{index}"), "sub"))
+            .collect();
 
-        let s1 = pool.preview(request(a.clone())).await.unwrap();
+        let s1 = pool.preview(request(target.clone())).await.unwrap();
         assert!(!s1.audio_included);
-        pool.preview(request(b.clone())).await.unwrap();
-        pool.preview(request(c.clone())).await.unwrap();
+        for key in &others {
+            pool.preview(request(key.clone())).await.unwrap();
+        }
 
-        // 切換為含音訊：應只取代 camera-a，不淘汰 B 與 C。
-        let mut req_a_audio = request(a.clone());
-        req_a_audio.include_audio = true;
-        let s2 = pool.preview(req_a_audio).await.unwrap();
+        // 切換為含音訊：應只取代 camera-0，不淘汰其他既有暖流。
+        let mut req_target_audio = request(target.clone());
+        req_target_audio.include_audio = true;
+        let s2 = pool.preview(req_target_audio).await.unwrap();
         assert!(s2.audio_included);
         assert!(!s2.reused);
         assert_ne!(s1.session_id, s2.session_id);
         assert_eq!(pool.len().await, MAX_POOL_STREAMS);
-        assert_eq!(factory.stopped(), vec![a.clone()]);
+        assert_eq!(factory.stopped(), vec![target.clone()]);
 
         let keys = pool.keys().await;
-        assert!(keys.contains(&a));
-        assert!(keys.contains(&b));
-        assert!(keys.contains(&c));
+        assert!(keys.contains(&target));
+        for key in &others {
+            assert!(keys.contains(key));
+        }
 
-        // 切回預設無音訊：應再度取代 camera-a，B 與 C 依然保留。
-        let s3 = pool.preview(request(a.clone())).await.unwrap();
+        // 切回預設無音訊：應再度取代 camera-0，其餘暖流依然保留。
+        let s3 = pool.preview(request(target.clone())).await.unwrap();
         assert!(!s3.audio_included);
         assert!(!s3.reused);
-        assert_eq!(factory.stopped(), vec![a.clone(), a]);
+        assert_eq!(factory.stopped(), vec![target.clone(), target]);
         assert_eq!(pool.len().await, MAX_POOL_STREAMS);
     }
 }
