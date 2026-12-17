@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/dev/tooling/cli/schema.json",
   "productName": "ONVIF View",
-  "version": "0.1.0",
+  "version": "26.12.17",
   "identifier": "com.onvif-viewer.app",
   "build": {
     "frontendDist": "../frontend/dist",

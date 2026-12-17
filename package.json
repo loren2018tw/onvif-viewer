@@ -1,7 +1,7 @@
 {
   "name": "onvif-viewer",
   "private": true,
-  "version": "0.1.0",
+  "version": "26.12.17",
   "type": "module",
   "scripts": {
     "dev": "vite --config frontend/vite.config.ts",

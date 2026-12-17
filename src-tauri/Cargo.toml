@@ -1,6 +1,6 @@
 [package]
 name = "onvif-viewer"
-version = "0.1.0"
+version = "26.12.17"
 edition = "2021"
 description = "ONVIF Camera Preview Tool"
 
